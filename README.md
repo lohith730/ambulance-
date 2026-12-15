@@ -7,8 +7,8 @@ estimates traffic, predicts it a few minutes ahead and routes the ambulance to a
 It runs on one computer. By default it uses a **simulated city** (6 × 6 junctions about 400 m apart
 in Hyderabad, 3 hospitals, 4 ambulances, 4 police junctions, 60 driver-app cars and a few parked
 phones). It can also load **real roads from OpenStreetMap** and take **live traffic from the
-Google Routes API** (see below). Each phone app is a browser screen here; the Flutter apps would
-call the same API.
+Google Routes API** (see below). Each phone app has a browser screen here, and the Flutter
+patient, crew and driver apps in [`mobile/`](mobile/README.md) use the same API.
 
 ## Run it
 
