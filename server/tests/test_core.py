@@ -262,3 +262,34 @@ def test_jam_seen_by_probes_triggers_reroute_with_saving():
     assert s.check_reroute(e)
     assert e.route.segments != before
     assert "saves" in e.events[-1]["text"]
+
+
+def test_real_crew_gps_drives_the_trip():
+    clock = ManualClock(T0)
+    s = System(clock=clock, seed=5)
+    e = s.sos(s.net.junctions["J2_3"].pos)
+    s.triage_and_dispatch(e.id, Triage(answered=False))
+    amb = s.ambulances[e.ambulance]
+    start = amb.pos
+    clock.advance(5)
+    s.tick(5)
+    assert amb.pos != start  # simulated until the phone reports
+    poly = e.route.polyline(s.net)
+    for along in range(0, int(poly.length) + 20, 40):
+        s.ambulance_location(amb.id, poly.point_at(along), 0)
+        clock.advance(4)
+        s.tick(4)  # the simulation must not move a phone-tracked ambulance
+        if e.status == "arrived":
+            break
+        assert amb.pos == poly.point_at(along)
+    assert amb.live_gps and e.status == "arrived"
+
+
+def test_crew_trip_endpoint_and_cors():
+    from fastapi.testclient import TestClient
+    from app import main
+    with TestClient(main.app) as c:
+        aid = c.get("/api/ambulances").json()[0]["id"]
+        r = c.options(f"/api/ambulances/{aid}/trip", headers={"Origin": "http://localhost:5000", "Access-Control-Request-Method": "GET"})
+        assert r.headers.get("access-control-allow-origin") in ("*", "http://localhost:5000")
+        assert [p["id"] for p in c.get("/api/profiles").json()][:2] == ["P1", "P2"]

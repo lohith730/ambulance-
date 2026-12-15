@@ -24,6 +24,7 @@ from .traffic import TrafficModel, rush_factor, travel_time_s
 REROUTE_EVERY_S = 60
 ON_SCENE_S = 90
 AUTO_DISPATCH_S = 90       # no call-back answer in time -> treat as emergency
+ARRIVE_WITHIN_M = 30       # real GPS this close to the end of the route counts as arrived
 AUTO_ACCEPT_S = 45         # simulated hospital accepts if nobody answers the dashboard
 STATUSES = ["requested", "waiting", "assigned", "on_the_way", "arrived", "to_hospital", "reached", "closed"]
 
@@ -416,10 +417,17 @@ class System:
     def ambulance_location(self, aid: str, pos: LatLng, heading: float = 0.0) -> None:
         """Location from a real ambulance app: match it to the route."""
         amb = self.ambulances[aid]
-        amb.pos, amb.heading, amb.last_update = pos, heading, self.now()
+        amb.pos, amb.heading, amb.last_update, amb.live_gps = pos, heading, self.now(), True
         e = self._trip_of(aid)
-        if e and e.route:
-            along = e.route.polyline(self.net).project(pos)[0]
+        if e and e.route and e.status in ("assigned", "on_the_way", "to_hospital"):
+            if e.status == "assigned":
+                e.status, e.times["on_the_way"] = "on_the_way", self.now()
+                self.log(e, "Ambulance on the way")
+            poly = e.route.polyline(self.net)
+            along = poly.project(pos)[0]
+            if along >= poly.length - ARRIVE_WITHIN_M:
+                self._arrive(e)
+                return
             d = 0.0
             for i, sid in enumerate(e.route.segments):
                 L = self.net.segments[sid].length_m
@@ -682,7 +690,8 @@ class System:
                 if est.source == "probes":
                     self.traffic.record_usual(sid, now, est.speed_kmph, alpha=0.05)
         for e in list(self.emergencies.values()):
-            if e.ambulance and e.status in ("assigned", "on_the_way", "to_hospital"):
+            if e.ambulance and e.status in ("assigned", "on_the_way", "to_hospital") \
+                    and not self.ambulances[e.ambulance].live_gps:
                 self._advance_ambulance(e, dt, now)
             self._auto_steps(e, now)
         self.publish("dispatch", {"type": "tick", "t": now})

@@ -32,6 +32,11 @@ runs (default 4). `SIMULATE=0` turns the simulation off, so only real app data m
    and the crew hears "Road ahead blocked. New route."
 6. Open **Hospital**, **Traffic police** and **Ambulance app** to see the pre-alert, vitals and junction alerts.
 
+## Phone apps
+
+The Flutter patient, ambulance crew and driver apps are in [`mobile/`](mobile/README.md). They use
+the same server API as the browser screens.
+
 ## Use a real map (OpenStreetMap)
 
 1. Download the roads for the pilot area once (south, west, north, east). The example is about
@@ -113,8 +118,7 @@ alert test (only the car ahead is alerted), hospital ranking and complete simula
 
 - **Map tiles.** The map screens draw the roads themselves; there is no background map image.
 - **Mappls.** Only the Google Routes traffic feed is written; a Mappls feed would plug in the same way.
-- **Flutter apps, MQTT, Redis, Firebase push and PostgreSQL.** The browser screens and in-memory
-  state stand in for them; the API and WebSocket channels are the same ones the apps would use.
+- **MQTT, Redis, Firebase push and PostgreSQL.** In-memory state and WebSockets stand in for them.
 - **Login, HTTPS and ambulance verification.** These are needed before any real use.
 - **First-aid text.** The steps shown are placeholders and must be written and approved by doctors.
 

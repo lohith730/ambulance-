@@ -49,6 +49,7 @@ class Ambulance:
     status: str = "available"   # available, busy
     heading: float = 0.0
     last_update: float = 0.0
+    live_gps: bool = False      # a real crew phone sends positions; the simulation leaves it alone
 
 
 @dataclass

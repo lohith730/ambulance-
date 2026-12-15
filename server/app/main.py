@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -28,6 +29,9 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Smart Ambulance System", lifespan=lifespan)
+# The phone apps' web build is served from another origin during development.
+app.add_middleware(CORSMiddleware, allow_origins=os.environ.get("CORS_ORIGINS", "*").split(","),
+                   allow_methods=["*"], allow_headers=["*"])
 
 
 def bad(exc: Exception):
@@ -139,6 +143,30 @@ def create_profile(p: ProfileIn):
     lat, lng = data.pop("lat"), data.pop("lng")
     system.profiles[pid] = Profile(pid, home=(lat, lng) if lat is not None else None, **data)
     return {"id": pid}
+
+
+@app.get("/api/profiles")
+def list_profiles():
+    """Demo only: the real app logs the user in and knows their own profile."""
+    return [{"id": p.id, "name": p.name} for p in system.profiles.values()]
+
+
+@app.get("/api/ambulances")
+def list_ambulances():
+    return [{"id": a.id, "vehicle_no": a.vehicle_no, "type": a.type, "status": a.status} for a in system.ambulances.values()]
+
+
+@app.get("/api/ambulances/{aid}/trip")
+def ambulance_trip(aid: str):
+    """The crew app's current trip, or null."""
+    need(system.ambulances, aid, "ambulance")
+    e = system._trip_of(aid)
+    if not e:
+        return None
+    d = system.emergency_json(e)
+    h = system.hospitals.get(e.hospital) if e.hospital else None
+    d["hospital_info"] = {"name": h.name, "phone": h.phone, "pos": list(system.net.junctions[h.junction].pos)} if h else None
+    return d
 
 
 @app.get("/api/profiles/{pid}")
