@@ -89,7 +89,7 @@ The key needs the Routes API enabled. Restrict it to that API and keep it out of
 | Assign the available, suitably equipped ambulance with the shortest predicted travel time | `app/system.py: _assign` |
 | Traffic estimation: 3-minute median of moving vehicles, < 3 vehicles → map service or past data, clear/slow/jammed bands, jammed only after 2 min under 40 % | `app/traffic.py` |
 | Prediction `v_pred = w·v_now + (1−w)·v_usual`, `w = e^(−h/15)` | `app/traffic.py: predict_speed` |
-| Route by summing predicted segment times for when the ambulance reaches each segment | `app/routing.py: Router.fastest` |
+| Route by summing predicted segment times for when the ambulance reaches each segment, found with time-dependent A* (straight-line and landmark lower bounds, so it returns the same route as Dijkstra while searching about half as many junctions) | `app/routing.py: Router.fastest` |
 | Automatic rerouting: every 60 s and at once on a report; 60 s and 10 % saving; 2-minute hold; next turn ≥ 200 m; blocked → switch at once; voice message | `app/routing.py: should_reroute`, `app/system.py: check_reroute` |
 | Driver alerts: ≤ 500 m ahead on the route, ≤ 25 m from the line, heading within 45°, once per trip | `app/alerts.py: driver_should_alert` |
 | Police alerted about 90 s before the ambulance reaches their junction | `app/alerts.py: police_to_notify` |
