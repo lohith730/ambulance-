@@ -13,10 +13,11 @@ import secrets
 import time
 from dataclasses import dataclass, field
 
-from . import alerts
+from . import alerts, live_traffic
 from .dispatch import Ambulance, Hospital, Triage, assess, rank_hospitals, suitable
-from .geo import LatLng, Polyline, distance_m, interpolate
-from .network import RoadNetwork, build_pilot_network
+from .geo import LatLng, distance_m
+from .city import grid_city, load_city
+from .network import RoadNetwork
 from .routing import (MIN_TURN_NOTICE_M, Route, Router, divergence_distance_m, should_reroute)
 from .traffic import TrafficModel, rush_factor, travel_time_s
 
@@ -139,10 +140,12 @@ class AlertRecord:
 
 
 class System:
-    def __init__(self, clock=None, seed: int = 7, simulate: bool = True):
-        self.clock = clock or Clock(float(os.environ.get("SIM_SPEED", "4")))
+    def __init__(self, clock=None, seed: int = 7, simulate: bool = True, city: str | None = None):
+        self.clock = clock or Clock(float(os.environ.get("SIM_SPEED", "4" if simulate else "1")))
         self.rng = random.Random(seed)
-        self.net: RoadNetwork = build_pilot_network()
+        city = city if city is not None else os.environ.get("CITY", "")
+        self.net, self.layout = load_city(city) if city else grid_city()
+        self.net: RoadNetwork
         self.traffic = TrafficModel(self.net)
         self.router = Router(self.net, self.traffic, ambulance_factor=0.9)
         self.simulate = simulate
@@ -161,6 +164,7 @@ class System:
         self._aid = 0
         self._last_map = -1e9
         self._last_usual = -1e9
+        self.live = live_traffic.from_env(self.net, self.traffic)
         self._seed_demo()
 
     # ------------------------------------------------------------------ setup
@@ -169,33 +173,27 @@ class System:
 
     def _seed_demo(self) -> None:
         now = self.now()
-        j = self.net.junctions
-        for hid, name, jn, spec, beds, wait in [
-            ("H1", "City General Hospital", "J1_4", {"general", "emergency", "trauma"}, 4, 600),
-            ("H2", "Heart & Care Institute", "J4_1", {"general", "cardiology", "emergency"}, 2, 300),
-            ("H3", "Lakeview Trauma Centre", "J5_5", {"general", "trauma", "emergency"}, 0, 240),
-        ]:
-            self.hospitals[hid] = Hospital(hid, name, jn, spec, beds, wait, now, "+91-40-0000-000" + hid[-1])
-        for aid, no, typ, jn in [
-            ("A1", "TS09 EM 1081", "ALS", "J0_0"), ("A2", "TS09 EM 1082", "BLS", "J3_3"),
-            ("A3", "TS09 EM 1083", "ALS", "J5_2"), ("A4", "TS09 EM 1084", "BLS", "J1_1"),
-        ]:
-            self.ambulances[aid] = Ambulance(aid, no, typ, j[jn].pos, "+91-90000-1108" + aid[-1], last_update=now)
-        self.profiles["P1"] = Profile(
-            "P1", "Ravi Kumar", "+91-98480-00001", "B+", "Penicillin", "Diabetes, hypertension",
-            "Metformin, Amlodipine", "Lakshmi (wife)", "+91-98480-00002", "Flat 3B, Sai Residency",
-            j["J2_1"].pos, "Opposite the blue water tank", "", "te")
-        self.profiles["P2"] = Profile(
-            "P2", "Fatima Begum", "+91-98480-00011", "O+", "", "Asthma", "Salbutamol inhaler",
-            "Imran (son)", "+91-98480-00012", "House 12, Street 4", j["J4_4"].pos,
-            "Green gate next to the mosque", "", "hi")
+        L = self.layout
+        snap = self.net.nearest_junction
+        for h in L.hospitals:
+            self.hospitals[h["id"]] = Hospital(
+                h["id"], h["name"], snap(tuple(h["at"])), set(h.get("specialties", ["general"])),
+                int(h.get("free_beds", 0)), float(h.get("waiting_min", 5)) * 60, now, h.get("phone", ""))
+        for i, a in enumerate(L.ambulances):
+            pos = self.net.junctions[snap(tuple(a["at"]))].pos
+            self.ambulances[a["id"]] = Ambulance(a["id"], a["vehicle_no"], a.get("type", "BLS"), pos,
+                                                 a.get("crew_phone", f"+91-90000-1108{i + 1}"), last_update=now)
+        for p in L.profiles:
+            d = dict(p)
+            home = d.pop("home", None)
+            self.profiles[d["id"]] = Profile(home=tuple(home) if home else None, **d)
         if self.simulate:
-            for i in range(60):
+            for i in range(L.sim_cars):
                 self._spawn_car(f"C{i}")
             for i in range(5):  # phones left in parked cars and walkers: must be filtered out
                 sid = self.rng.choice(list(self.net.segments))
-                a, b = self.net.seg_line(sid)
-                self.cars[f"PK{i}"] = Car(f"PK{i}", interpolate(a, b, 0.5), self.net.segments[sid].bearing,
+                poly = self.net.seg_poly(sid)
+                self.cars[f"PK{i}"] = Car(f"PK{i}", poly.point_at(poly.length / 2), self.net.segments[sid].bearing,
                                           0.0, True, route=[sid], parked=True)
 
     def _random_route(self, start: str) -> list[str]:
@@ -461,7 +459,7 @@ class System:
             else:
                 e.seg_progress += v * left
                 left = 0
-            amb.heading = seg.bearing
+            amb.heading = self.net.seg_poly(sid).project(self.net.seg_poly(sid).point_at(e.seg_progress))[2]
         if e.seg_idx >= len(e.route.segments):
             e.seg_idx = len(e.route.segments) - 1
             e.seg_progress = self.net.segments[e.route.segments[-1]].length_m
@@ -503,9 +501,7 @@ class System:
             t += blend
 
     def _pos(self, e: Emergency) -> LatLng:
-        sid = e.route.segments[e.seg_idx]
-        a, b = self.net.seg_line(sid)
-        return interpolate(a, b, e.seg_progress / self.net.segments[sid].length_m)
+        return self.net.seg_poly(e.route.segments[e.seg_idx]).point_at(e.seg_progress)
 
     def along_m(self, e: Emergency) -> float:
         return sum(self.net.segments[s].length_m for s in e.route.segments[:e.seg_idx]) + e.seg_progress
@@ -674,10 +670,10 @@ class System:
                 self._auto_steps(e, now)
             return
         self._move_cars(dt, now)
-        if now - self._last_map >= 60:  # map service live traffic, main roads only, a minute late
+        if not self.live and now - self._last_map >= 60:  # simulated map service: main roads, a minute late
             self._last_map = now
             for sid, seg in self.net.segments.items():
-                if seg.free_flow_kmph >= 50:
+                if seg.main:
                     self.traffic.set_map_speed(sid, self.true_speed(sid, now) * self.rng.uniform(0.9, 1.1), now)
         self.estimates = self.traffic.estimate_all(now)
         if now - self._last_usual >= 300:
@@ -742,8 +738,9 @@ class System:
                 sid = car.route[0]
                 seg = self.net.segments[sid]
                 car.progress = min(car.progress, seg.length_m)
-            a, b = self.net.seg_line(sid)
-            car.pos = interpolate(a, b, car.progress / seg.length_m)
+            poly = self.net.seg_poly(sid)
+            car.pos = poly.point_at(car.progress)
+            car.heading = poly.project(car.pos)[2]
             if now - car.last_probe >= 2:
                 car.last_probe = now
                 self.traffic.add_probe(sid, car.id, max(0.0, car.speed_kmph * self.rng.uniform(0.9, 1.1)), now)
@@ -836,7 +833,10 @@ class System:
             "junctions": [{"id": j.id, "pos": list(j.pos), "police": j.police_post, "name": j.name}
                           for j in self.net.junctions.values()],
             "segments": [{"id": s.id, "start": s.start, "end": s.end, "free_flow": s.free_flow_kmph,
-                          "length_m": round(s.length_m)} for s in self.net.segments.values()],
+                          "length_m": round(s.length_m), "road": s.road, "main": s.main,
+                          "points": [[round(p[0], 6), round(p[1], 6)] for p in s.points]}
+                         for s in self.net.segments.values()],
+            "name": self.net.name,
         }
 
     def state_json(self) -> dict:
@@ -855,6 +855,14 @@ class System:
             "profiles": [{"id": p.id, "name": p.name} for p in self.profiles.values()],
         }
 
+    def priority_segments(self) -> list[str]:
+        """Roads ahead of every active ambulance: these get live traffic first."""
+        out = []
+        for e in self.emergencies.values():
+            if e.active and e.route:
+                out.extend(e.route.segments[e.seg_idx:e.seg_idx + 15])
+        return out
+
     def metrics_json(self) -> dict:
         def mean(x):
             return round(sum(x) / len(x), 2) if x else None
@@ -868,6 +876,8 @@ class System:
             "segment_time_mae_current_only_s": mean(self.metrics["naive_err"]),
             "ambulance_factor": round(self.router.ambulance_factor, 3),
             "segments_measured": len(self.metrics["pred_err"]),
+            "map": {"name": self.net.name, "junctions": len(self.net.junctions), "segments": len(self.net.segments)},
+            "live_traffic": self.live.status() if self.live else None,
         }
 
     def nearest_segment(self, pos: LatLng) -> str | None:
@@ -877,5 +887,3 @@ class System:
         return distance_m(self.ambulances[e.ambulance].pos, e.pos) if e.ambulance else 0.0
 
 
-def segment_polyline(net: RoadNetwork, sid: str) -> Polyline:
-    return Polyline(list(net.seg_line(sid)))

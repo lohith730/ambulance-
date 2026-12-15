@@ -4,9 +4,11 @@ A working pilot of the design in *Smart Ambulance System with Traffic Prediction
 the patient, ambulance, traffic police, drivers and hospital through one central server that
 estimates traffic, predicts it a few minutes ahead and routes the ambulance to a suitable hospital.
 
-This build runs on one computer, with a **simulated city** (6 × 6 junctions about 400 m apart in
-Hyderabad, 3 hospitals, 4 ambulances, 4 police junctions, 60 driver-app cars and a few parked
-phones). Each phone app is a browser screen here; the Flutter apps would call the same API.
+It runs on one computer. By default it uses a **simulated city** (6 × 6 junctions about 400 m apart
+in Hyderabad, 3 hospitals, 4 ambulances, 4 police junctions, 60 driver-app cars and a few parked
+phones). It can also load **real roads from OpenStreetMap** and take **live traffic from the
+Google Routes API** (see below). Each phone app is a browser screen here; the Flutter apps would
+call the same API.
 
 ## Run it
 
@@ -30,6 +32,49 @@ runs (default 4). `SIMULATE=0` turns the simulation off, so only real app data m
    and the crew hears "Road ahead blocked. New route."
 6. Open **Hospital**, **Traffic police** and **Ambulance app** to see the pre-alert, vitals and junction alerts.
 
+## Use a real map (OpenStreetMap)
+
+1. Download the roads for the pilot area once (south, west, north, east). The example is about
+   2.7 × 2.7 km around Punjagutta and Banjara Hills:
+
+   ```bash
+   cd server
+   python -m app.osm fetch 17.415 78.435 17.440 78.460 -o data/hyderabad_pilot.osm.json
+   ```
+
+   It prints how many junctions and road segments it built. Roads are cut at every junction and
+   into parts of at most 500 m; one-way streets, roundabouts and `maxspeed` tags are respected,
+   and pieces of road that cannot be driven both into and out of are dropped.
+
+2. Edit `server/data/hyderabad_pilot.json`: the partner hospital(s), ambulance stations and police
+   junctions, as latitude/longitude. Each is snapped to the nearest junction. The hospitals in the
+   file are **demo data** with made-up beds and specialties. Leave `police_posts` empty and set
+   `auto_police_posts` to let the server pick the busiest main-road junctions, at least 400 m apart.
+
+3. Start the server with that city:
+
+   ```bash
+   CITY=data/hyderabad_pilot.json SIM_SPEED=4 uvicorn app.main:app --port 8000
+   ```
+
+For a different area, copy the city file, change `bbox`, `osm_file` and the places, and fetch again.
+Map data is © OpenStreetMap contributors (ODbL); the map screens show this credit.
+
+## Live traffic (Google Routes API)
+
+```bash
+GOOGLE_MAPS_API_KEY=... CITY=data/hyderabad_pilot.json SIMULATE=0 uvicorn app.main:app --port 8000
+```
+
+Every `TRAFFIC_INTERVAL_S` seconds (default 300) the server asks Routes API `computeRoutes` for a
+traffic-aware drive along chosen road segments and stores the speed as the map service value.
+Roads ahead of active ambulances go first, then main roads in turn. Answers whose route clearly
+leaves the road (a detour) are ignored. Requests are billed per call, so they are capped at
+`TRAFFIC_MAX_PER_HOUR` (default 600); `GET /api/metrics` shows usage and the last error. With
+`SIMULATE=0` the clock runs in real time and nothing is simulated: positions come from the apps.
+
+The key needs the Routes API enabled. Restrict it to that API and keep it out of the code.
+
 ## What is implemented, and where
 
 | From the document | Where |
@@ -48,6 +93,7 @@ runs (default 4). `SIMULATE=0` turns the simulation off, so only real app data m
 | Live tracking over WebSocket, random link code that stops working when the trip ends, last-update age | `web/track.html`, `/ws/track/{code}` |
 | Road reports (accident, block, flooding, procession) remove a road until cleared | `POST /api/reports`, `web/police.html` |
 | Ambulance time factor learned from recorded trips; prediction error vs current speed alone | `app/system.py: _segment_done`, `GET /api/metrics` |
+| Road segments of 100–500 m from a real map; map service live traffic first | `app/osm.py`, `app/city.py`, `app/live_traffic.py` |
 | Tables from "Data stored" | `server/db/schema.sql` |
 
 The thresholds (500 m, 25 m, 45°, 90 s, 60 s, 10 %, 200 m, 2 min) are constants at the top of
@@ -65,9 +111,8 @@ alert test (only the car ahead is alerted), hospital ranking and complete simula
 
 ## Not in this pilot build
 
-- **Real map data and traffic.** The city is a generated grid. For the pilot, load road segments
-  from OpenStreetMap or Mappls into `road_segments`, and feed `TrafficModel.set_map_speed` from the
-  Google Maps or Mappls traffic API.
+- **Map tiles.** The map screens draw the roads themselves; there is no background map image.
+- **Mappls.** Only the Google Routes traffic feed is written; a Mappls feed would plug in the same way.
 - **Flutter apps, MQTT, Redis, Firebase push and PostgreSQL.** The browser screens and in-memory
   state stand in for them; the API and WebSocket channels are the same ones the apps would use.
 - **Login, HTTPS and ambulance verification.** These are needed before any real use.

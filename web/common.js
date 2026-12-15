@@ -62,12 +62,20 @@ class CityMap {
   constructor(container, network, opts = {}) {
     this.net = network;
     this.opts = opts;
-    this.root = svg("svg", { class: "citymap", viewBox: "0 0 1000 1000", preserveAspectRatio: "xMidYMid meet" });
-    container.innerHTML = "";
-    container.append(this.root);
     const lats = network.junctions.map((j) => j.pos[0]);
     const lngs = network.junctions.map((j) => j.pos[1]);
     this.b = { minLat: Math.min(...lats), maxLat: Math.max(...lats), minLng: Math.min(...lngs), maxLng: Math.max(...lngs) };
+    // Same scale both ways so real streets keep their shape.
+    this.kx = Math.cos(((this.b.minLat + this.b.maxLat) / 2) * Math.PI / 180);
+    const spanX = (this.b.maxLng - this.b.minLng) * this.kx || 1e-6, spanY = (this.b.maxLat - this.b.minLat) || 1e-6;
+    this.pad = 50;
+    this.scale = 900 / Math.max(spanX, spanY);
+    this.W = spanX * this.scale + 2 * this.pad;
+    this.H = spanY * this.scale + 2 * this.pad;
+    const dense = network.segments.length > 400;
+    this.root = svg("svg", { class: "citymap", viewBox: `0 0 ${this.W} ${this.H}`, preserveAspectRatio: "xMidYMid meet" });
+    container.innerHTML = "";
+    container.append(this.root);
     this.layers = {};
     for (const name of ["roads", "route", "junctions", "places", "cars", "vehicles", "top"]) {
       this.layers[name] = svg("g");
@@ -76,17 +84,23 @@ class CityMap {
     this.jpos = Object.fromEntries(network.junctions.map((j) => [j.id, j.pos]));
     this.segEls = {};
     for (const s of network.segments) {
-      const [x1, y1] = this.xy(this.jpos[s.start]);
-      const [x2, y2] = this.xy(this.jpos[s.end]);
-      const len = Math.hypot(x2 - x1, y2 - y1);
-      const ox = ((y2 - y1) / len) * 4, oy = (-(x2 - x1) / len) * 4; // keep left (Indian roads)
-      const line = svg("line", {
-        x1: x1 + ox, y1: y1 + oy, x2: x2 + ox, y2: y2 + oy,
-        stroke: "#ced4da", "stroke-width": s.free_flow >= 50 ? 6 : 4, "stroke-linecap": "round", class: "seg",
+      const pts = (s.points && s.points.length >= 2 ? s.points : [this.jpos[s.start], this.jpos[s.end]]).map((p) => this.xy(p));
+      // Shift each road to its left-hand side (Indian roads) so both directions show.
+      const off = dense ? (s.main ? 2.2 : 1.4) : 4;
+      const shifted = pts.map((p, i) => {
+        const a = pts[Math.max(0, i - 1)], b = pts[Math.min(pts.length - 1, i + 1)];
+        const dx = b[0] - a[0], dy = b[1] - a[1], len = Math.hypot(dx, dy) || 1;
+        return [p[0] + (dy / len) * off, p[1] - (dx / len) * off];
+      });
+      const width = dense ? (s.main ? 3.5 : 2) : (s.main || s.free_flow >= 50 ? 6 : 4);
+      const line = svg("polyline", {
+        points: shifted.map((p) => p.map((v) => v.toFixed(1)).join(",")).join(" "), fill: "none",
+        stroke: "#ced4da", "stroke-width": width, "stroke-linecap": "round", "stroke-linejoin": "round", class: "seg",
       });
       line.dataset.id = s.id;
+      line.dataset.road = s.road || "";
       const title = svg("title");
-      title.textContent = s.id;
+      title.textContent = s.road ? `${s.road} (${s.id})` : s.id;
       line.append(title);
       if (opts.onSegment) line.addEventListener("click", (ev) => { ev.stopPropagation(); opts.onSegment(s.id); });
       this.segEls[s.id] = line;
@@ -104,9 +118,14 @@ class CityMap {
         title.textContent = `${j.name} (police post)`;
         g.append(title);
         this.layers.junctions.append(g);
-      } else {
+      } else if (!dense) {
         this.layers.junctions.append(svg("circle", { cx: x, cy: y, r: 4, fill: "#adb5bd" }));
       }
+    }
+    if (network.name && network.name !== "Simulated grid") {
+      const credit = svg("text", { x: this.W - 8, y: this.H - 8, "text-anchor": "end", "font-size": 14, fill: "#868e96" });
+      credit.textContent = "Map data © OpenStreetMap contributors";
+      this.layers.top.append(credit);
     }
     if (opts.onClick) {
       this.root.addEventListener("click", (ev) => opts.onClick(this.latlng(ev)));
@@ -118,19 +137,14 @@ class CityMap {
   }
 
   xy([lat, lng]) {
-    const pad = 70, w = 1000 - 2 * pad;
-    const x = pad + ((lng - this.b.minLng) / (this.b.maxLng - this.b.minLng)) * w;
-    const y = pad + ((this.b.maxLat - lat) / (this.b.maxLat - this.b.minLat)) * w;
-    return [x, y];
+    return [this.pad + (lng - this.b.minLng) * this.kx * this.scale, this.pad + (this.b.maxLat - lat) * this.scale];
   }
 
   latlng(ev) {
     const pt = this.root.createSVGPoint();
     pt.x = ev.clientX; pt.y = ev.clientY;
     const p = pt.matrixTransform(this.root.getScreenCTM().inverse());
-    const pad = 70, w = 1000 - 2 * pad;
-    return [this.b.maxLat - ((p.y - pad) / w) * (this.b.maxLat - this.b.minLat),
-            this.b.minLng + ((p.x - pad) / w) * (this.b.maxLng - this.b.minLng)];
+    return [this.b.maxLat - (p.y - this.pad) / this.scale, this.b.minLng + (p.x - this.pad) / (this.kx * this.scale)];
   }
 
   setTraffic(traffic) {
@@ -138,7 +152,7 @@ class CityMap {
       const el = this.segEls[sid];
       if (!el) continue;
       el.setAttribute("stroke", TRAFFIC_COLORS[t.status] || "#ced4da");
-      el.querySelector("title").textContent = `${sid}: ${t.v} km/h, ${t.status} (from ${t.src}${t.n ? `, ${t.n} vehicles` : ""})`;
+      el.querySelector("title").textContent = `${el.dataset.road ? el.dataset.road + " · " : ""}${t.v} km/h, ${t.status} (from ${t.src}${t.n ? `, ${t.n} vehicles` : ""}) · ${sid}`;
       el.setAttribute("stroke-dasharray", t.status === "blocked" ? "6 6" : "");
     }
   }

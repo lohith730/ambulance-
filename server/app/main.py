@@ -19,9 +19,12 @@ system = System(simulate=os.environ.get("SIMULATE", "1") == "1")
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    task = asyncio.create_task(system.run())
+    tasks = [asyncio.create_task(system.run())]
+    if system.live:
+        tasks.append(asyncio.create_task(system.live.run(system.priority_segments, system.now)))
     yield
-    task.cancel()
+    for t in tasks:
+        t.cancel()
 
 
 app = FastAPI(title="Smart Ambulance System", lifespan=lifespan)

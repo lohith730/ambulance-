@@ -21,15 +21,28 @@ class Route:
     total_s: float
     segment_s: list[float] = field(default_factory=list)
 
+    def points(self, net: RoadNetwork) -> list:
+        """The road shape of the whole route, following each road's curves."""
+        if not self.segments:
+            return [net.junctions[self.junctions[0]].pos] if self.junctions else []
+        pts = list(net.segments[self.segments[0]].points)
+        for sid in self.segments[1:]:
+            pts.extend(net.segments[sid].points[1:])
+        return pts
+
     def polyline(self, net: RoadNetwork) -> Polyline:
-        return Polyline([net.junctions[j].pos for j in self.junctions])
+        cached = getattr(self, "_poly", None)
+        if cached is None:
+            cached = Polyline(self.points(net))
+            object.__setattr__(self, "_poly", cached)
+        return cached
 
     def to_json(self, net: RoadNetwork) -> dict:
         return {
             "segments": self.segments,
             "junctions": self.junctions,
             "total_s": round(self.total_s, 1),
-            "points": [list(net.junctions[j].pos) for j in self.junctions],
+            "points": [[round(p[0], 6), round(p[1], 6)] for p in self.points(net)],
         }
 
 
