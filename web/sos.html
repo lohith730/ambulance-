@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SOS – Smart Ambulance</title><link rel="stylesheet" href="style.css"></head>
+<body><script src="common.js"></script><script>document.body.prepend(nav("sos.html"))</script>
+<main class="phone">
+  <div class="card">
+    <div class="row" style="justify-content:space-between">
+      <label>Profile <select id="profile"></select></label>
+      <span id="langbox"></span>
+    </div>
+    <label class="row"><input type="checkbox" id="family"> <span id="familyLbl"></span></label>
+    <p class="muted" id="where">Location: tap the map below to set where you are (the demo city is simulated).</p>
+    <div id="map" style="border-radius:8px;overflow:hidden"></div>
+  </div>
+  <div id="screen"></div>
+</main>
+<script>
+let map, pos = null, profiles = [], countdown = null;
+
+// Sample text only: the real steps must be written and approved by doctors.
+const FIRST_AID = {
+  cardiology: ["Sit the person down and keep them calm.", "Loosen tight clothing.", "If they stop breathing, start chest compressions: hard and fast in the centre of the chest."],
+  trauma: ["Press firmly on the wound with a clean cloth.", "Do not remove anything stuck in the wound.", "Keep the person still and warm."],
+  default: ["Stay with the person and keep them calm.", "If they are unconscious but breathing, turn them on their side.", "Keep the phone near you: the ambulance crew may call."],
+};
+
+async function init() {
+  $("#langbox").append(langPicker(render));
+  const st = await api("/api/state");
+  profiles = st.profiles;
+  const sel = $("#profile");
+  sel.append(h("option", { value: "" }, "No profile"), ...profiles.map((p) => h("option", { value: p.id }, `${p.name} (${p.id})`)));
+  sel.value = "P1";
+  const net = await api("/api/network");
+  map = new CityMap($("#map"), net, { markerScale: 2, onClick: (p) => { pos = p; showPos(); } });
+  if (navigator.geolocation) navigator.geolocation.getCurrentPosition(() => {}, () => {}); // ask permission early, like the real app
+  render();
+}
+
+function showPos() {
+  if (pos) map.marker("me", "patient", pos, "You");
+  $("#where").textContent = pos ? `Location: ${pos[0].toFixed(5)}, ${pos[1].toFixed(5)}` : "Location: tap the map to set where you are.";
+}
+
+function render() {
+  $("#familyLbl").textContent = t("family");
+  const s = $("#screen");
+  s.innerHTML = "";
+  const tripId = sessionStorage.getItem("trip");
+  if (tripId) return renderSent(JSON.parse(tripId));
+  s.append(h("div", { class: "card", style: "text-align:center" },
+    h("button", { class: "sos-btn", onclick: startCountdown }, t("sos")),
+    h("p", { class: "muted" }, "One press sends your location and medical profile, then calls 108.")));
+}
+
+function startCountdown() {
+  if (!pos && !$("#family").checked) { alert("Tap the map to set your location first."); return; }
+  let n = 5;
+  const s = $("#screen");
+  const draw = () => {
+    s.innerHTML = "";
+    s.append(h("div", { class: "card", style: "text-align:center" },
+      h("p", { style: "font-size:20px" }, `${t("hold")} ${n}…`),
+      h("button", { class: "danger", style: "font-size:22px;padding:14px 40px", onclick: () => { clearInterval(countdown); render(); } }, t("cancel"))));
+  };
+  draw();
+  countdown = setInterval(() => { n--; if (n <= 0) { clearInterval(countdown); send(); } else draw(); }, 1000);
+}
+
+async function send() {
+  const family = $("#family").checked;
+  const body = { profile_id: $("#profile").value || null, language: getLang(), source: family ? "family" : "app",
+    booked_by: family ? "Relative (via app)" : "" };
+  if (pos && !family) { body.lat = pos[0]; body.lng = pos[1]; }
+  try {
+    const r = await api("/api/sos", body);
+    sessionStorage.setItem("trip", JSON.stringify(r));
+    renderSent(r);
+  } catch (e) {
+    // No internet: prepare the SMS for the user to send.
+    renderSms(e.message);
+  }
+}
+
+function renderSms(why) {
+  const body = `SOS ${$("#profile").value || "-"} ${pos ? pos[0].toFixed(5) + "," + pos[1].toFixed(5) : ""}`;
+  $("#screen").innerHTML = "";
+  $("#screen").append(h("div", { class: "card" }, h("h2", {}, t("sms")), h("p", { class: "muted" }, why),
+    h("p", {}, h("code", {}, body)), h("a", { class: "btn danger", href: `sms:108?body=${encodeURIComponent(body)}` }, t("sms")),
+    " ", h("a", { class: "btn", href: "tel:108" }, t("call108"))));
+}
+
+let trackSock = null, aidShown = null;
+function renderSent(r) {
+  const s = $("#screen");
+  s.innerHTML = "";
+  const box = h("div", { class: "card" },
+    h("h2", {}, `✅ ${t("sent")}`),
+    h("div", { class: "row" }, h("a", { class: "btn danger", href: "tel:108" }, `📞 ${t("call108")}`),
+      h("a", { class: "btn primary", href: `track.html?code=${r.code}` }, t("track")),
+      h("a", { class: "btn", href: `sms:108?body=${encodeURIComponent(r.sms_fallback)}` }, t("sms"))),
+    h("p", { class: "muted" }, `The dispatcher will call you back. Share this link with family: `,
+      h("a", { href: `track.html?code=${r.code}` }, `${location.origin}/web/track.html?code=${r.code.slice(0, 6)}…`)),
+    h("div", { id: "eta" }),
+    h("h3", {}, t("firstAid")), h("ol", { id: "aid" }, ...FIRST_AID.default.map((x) => h("li", {}, x))),
+    h("p", { class: "muted" }, "Sample first-aid text. In the real app these voice and picture steps are written and approved by doctors."),
+    h("button", { onclick: () => { sessionStorage.removeItem("trip"); trackSock && trackSock.stop(); render(); } }, "New SOS"));
+  s.append(box);
+  trackSock && trackSock.stop();
+  trackSock = live(`/ws/track/${r.code}`, async (m) => {
+    if (m.type === "update") {
+      $("#eta").innerHTML = "";
+      $("#eta").append(h("p", {}, h("b", {}, t("st_" + m.trip.status)), m.trip.eta_s ? ` · ${t("eta")} ${fmtEta(m.trip.eta_s)}` : ""));
+      if (aidShown === m.trip.status) return;
+      aidShown = m.trip.status;
+      const e = await api(`/api/emergencies/${r.id}`).catch(() => null);
+      if (e && e.specialty) {
+        const steps = FIRST_AID[e.specialty] || FIRST_AID.default;
+        $("#aid").innerHTML = "";
+        $("#aid").append(...steps.map((x) => h("li", {}, x)));
+      }
+    }
+    if (m.type === "ended") { $("#eta").textContent = t("st_reached"); }
+  }, (ev) => ev.code !== 4404);
+}
+init();
+</script></body></html>

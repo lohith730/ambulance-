@@ -1,0 +1,881 @@
+"""The central server: keeps every trip, decides who hears about it, and runs the pilot simulation.
+
+State is in memory for the demo; db/schema.sql shows the PostgreSQL/PostGIS tables
+for a real deployment.
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+import random
+import re
+import secrets
+import time
+from dataclasses import dataclass, field
+
+from . import alerts
+from .dispatch import Ambulance, Hospital, Triage, assess, rank_hospitals, suitable
+from .geo import LatLng, Polyline, distance_m, interpolate
+from .network import RoadNetwork, build_pilot_network
+from .routing import (MIN_TURN_NOTICE_M, Route, Router, divergence_distance_m, should_reroute)
+from .traffic import TrafficModel, rush_factor, travel_time_s
+
+REROUTE_EVERY_S = 60
+ON_SCENE_S = 90
+AUTO_DISPATCH_S = 90       # no call-back answer in time -> treat as emergency
+AUTO_ACCEPT_S = 45         # simulated hospital accepts if nobody answers the dashboard
+STATUSES = ["requested", "waiting", "assigned", "on_the_way", "arrived", "to_hospital", "reached", "closed"]
+
+
+class Clock:
+    """Simulated time, running `speed` times faster than real time."""
+
+    def __init__(self, speed: float = 1.0, start: float | None = None):
+        self.speed = speed
+        self.real0 = time.time()
+        self.sim0 = start if start is not None else self.real0
+
+    def now(self) -> float:
+        return self.sim0 + (time.time() - self.real0) * self.speed
+
+
+class ManualClock:
+    def __init__(self, start: float):
+        self.t = start
+        self.speed = 1.0
+
+    def now(self) -> float:
+        return self.t
+
+    def advance(self, dt: float) -> None:
+        self.t += dt
+
+
+@dataclass
+class Profile:
+    id: str
+    name: str
+    phone: str
+    blood_group: str = ""
+    allergies: str = ""
+    conditions: str = ""
+    medicines: str = ""
+    contact_name: str = ""
+    contact_phone: str = ""
+    address: str = ""
+    home: LatLng | None = None
+    landmark: str = ""
+    photo_url: str = ""
+    language: str = "en"
+    consent: bool = True
+
+
+@dataclass
+class Emergency:
+    id: str
+    pos: LatLng
+    created: float
+    profile: Profile | None
+    caller_phone: str
+    language: str = "en"
+    source: str = "app"          # app, sms, family, widget
+    booked_by: str = ""
+    status: str = "requested"
+    priority: str = ""
+    needs: str = ""
+    specialty: str = "general"
+    triage: dict = field(default_factory=dict)
+    ambulance: str | None = None
+    hospital: str | None = None
+    hospital_status: str = ""     # requested, accepted, declined
+    hospital_requested_at: float = 0.0
+    declined: set[str] = field(default_factory=set)
+    ranking: list[dict] = field(default_factory=list)
+    code: str = field(default_factory=lambda: secrets.token_urlsafe(16))
+    route: Route | None = None
+    seg_idx: int = 0
+    seg_progress: float = 0.0
+    eta_s: float = 0.0
+    last_route_change: float = -1e9
+    last_reroute_check: float = 0.0
+    alerted_drivers: set[str] = field(default_factory=set)
+    notified_police: set[str] = field(default_factory=set)
+    vitals: list[dict] = field(default_factory=list)
+    events: list[dict] = field(default_factory=list)
+    times: dict[str, float] = field(default_factory=dict)
+    scene_until: float = 0.0
+    seg_entry: tuple[float, float] | None = None  # (entry time, car time predicted at entry)
+    plan: dict[str, tuple[float, float]] = field(default_factory=dict)  # seg -> (blend forecast, current-speed-only forecast), as planned
+
+    @property
+    def active(self) -> bool:
+        return self.status not in ("reached", "closed")
+
+
+@dataclass
+class Car:
+    """A driver-app user: sends speed in, gets a voice alert out."""
+    id: str
+    pos: LatLng
+    heading: float = 0.0
+    speed_kmph: float = 0.0
+    simulated: bool = True
+    factor: float = 1.0
+    route: list[str] = field(default_factory=list)
+    progress: float = 0.0
+    parked: bool = False
+    last_probe: float = 0.0
+
+
+@dataclass
+class AlertRecord:
+    id: int
+    emergency: str
+    receiver: str     # driver id or police junction
+    kind: str         # driver, police
+    sent: float
+    received: float | None = None
+    message: str = ""
+
+
+class System:
+    def __init__(self, clock=None, seed: int = 7, simulate: bool = True):
+        self.clock = clock or Clock(float(os.environ.get("SIM_SPEED", "4")))
+        self.rng = random.Random(seed)
+        self.net: RoadNetwork = build_pilot_network()
+        self.traffic = TrafficModel(self.net)
+        self.router = Router(self.net, self.traffic, ambulance_factor=0.9)
+        self.simulate = simulate
+        self.profiles: dict[str, Profile] = {}
+        self.ambulances: dict[str, Ambulance] = {}
+        self.hospitals: dict[str, Hospital] = {}
+        self.emergencies: dict[str, Emergency] = {}
+        self.cars: dict[str, Car] = {}
+        self.alerts: list[AlertRecord] = []
+        self.subs: dict[str, set[asyncio.Queue]] = {}
+        self.truth_noise = {sid: self.rng.uniform(0.75, 1.5) for sid in self.net.segments}
+        self.incidents: dict[str, tuple[float, float]] = {}  # seg -> (factor, until)
+        self.estimates = {}
+        self.metrics = {"pred_err": [], "naive_err": [], "sos_latency": []}
+        self._eid = 0
+        self._aid = 0
+        self._last_map = -1e9
+        self._last_usual = -1e9
+        self._seed_demo()
+
+    # ------------------------------------------------------------------ setup
+    def now(self) -> float:
+        return self.clock.now()
+
+    def _seed_demo(self) -> None:
+        now = self.now()
+        j = self.net.junctions
+        for hid, name, jn, spec, beds, wait in [
+            ("H1", "City General Hospital", "J1_4", {"general", "emergency", "trauma"}, 4, 600),
+            ("H2", "Heart & Care Institute", "J4_1", {"general", "cardiology", "emergency"}, 2, 300),
+            ("H3", "Lakeview Trauma Centre", "J5_5", {"general", "trauma", "emergency"}, 0, 240),
+        ]:
+            self.hospitals[hid] = Hospital(hid, name, jn, spec, beds, wait, now, "+91-40-0000-000" + hid[-1])
+        for aid, no, typ, jn in [
+            ("A1", "TS09 EM 1081", "ALS", "J0_0"), ("A2", "TS09 EM 1082", "BLS", "J3_3"),
+            ("A3", "TS09 EM 1083", "ALS", "J5_2"), ("A4", "TS09 EM 1084", "BLS", "J1_1"),
+        ]:
+            self.ambulances[aid] = Ambulance(aid, no, typ, j[jn].pos, "+91-90000-1108" + aid[-1], last_update=now)
+        self.profiles["P1"] = Profile(
+            "P1", "Ravi Kumar", "+91-98480-00001", "B+", "Penicillin", "Diabetes, hypertension",
+            "Metformin, Amlodipine", "Lakshmi (wife)", "+91-98480-00002", "Flat 3B, Sai Residency",
+            j["J2_1"].pos, "Opposite the blue water tank", "", "te")
+        self.profiles["P2"] = Profile(
+            "P2", "Fatima Begum", "+91-98480-00011", "O+", "", "Asthma", "Salbutamol inhaler",
+            "Imran (son)", "+91-98480-00012", "House 12, Street 4", j["J4_4"].pos,
+            "Green gate next to the mosque", "", "hi")
+        if self.simulate:
+            for i in range(60):
+                self._spawn_car(f"C{i}")
+            for i in range(5):  # phones left in parked cars and walkers: must be filtered out
+                sid = self.rng.choice(list(self.net.segments))
+                a, b = self.net.seg_line(sid)
+                self.cars[f"PK{i}"] = Car(f"PK{i}", interpolate(a, b, 0.5), self.net.segments[sid].bearing,
+                                          0.0, True, route=[sid], parked=True)
+
+    def _random_route(self, start: str) -> list[str]:
+        dst = self.rng.choice([k for k in self.net.junctions if k != start])
+        r = self.router.fastest(start, dst, self.now())
+        return r.segments if r else []
+
+    def _spawn_car(self, cid: str) -> None:
+        start = self.rng.choice(list(self.net.junctions))
+        self.cars[cid] = Car(cid, self.net.junctions[start].pos, factor=self.rng.uniform(0.85, 1.1),
+                             route=self._random_route(start))
+
+    # ---------------------------------------------------------------- pub/sub
+    def subscribe(self, channel: str) -> asyncio.Queue:
+        q: asyncio.Queue = asyncio.Queue(maxsize=200)
+        self.subs.setdefault(channel, set()).add(q)
+        return q
+
+    def unsubscribe(self, channel: str, q: asyncio.Queue) -> None:
+        self.subs.get(channel, set()).discard(q)
+
+    def publish(self, channel: str, msg: dict) -> None:
+        for q in list(self.subs.get(channel, ())):
+            if q.full():
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            q.put_nowait(msg)
+
+    def log(self, e: Emergency, text: str) -> None:
+        e.events.append({"t": self.now(), "text": text})
+
+    # ------------------------------------------------------------ ground truth
+    def true_speed(self, sid: str, now: float) -> float:
+        seg = self.net.segments[sid]
+        if sid in self.traffic.blocked:
+            return 2.0
+        v = min(seg.free_flow_kmph, seg.free_flow_kmph * rush_factor(now) * self.truth_noise[sid])
+        inc = self.incidents.get(sid)
+        if inc:
+            if now < inc[1]:
+                v *= inc[0]
+            else:
+                del self.incidents[sid]
+        return v
+
+    def add_jam(self, sid: str, factor: float = 0.15, minutes: float = 15) -> None:
+        self.incidents[sid] = (factor, self.now() + minutes * 60)
+
+    # ---------------------------------------------------------------- SOS flow
+    def sos(self, pos: LatLng | None, profile_id: str | None = None, phone: str = "", language: str = "en",
+            source: str = "app", booked_by: str = "") -> Emergency:
+        profile = self.profiles.get(profile_id) if profile_id else None
+        if pos is None:
+            if not (profile and profile.home):
+                raise ValueError("location needed: no GPS and no saved address")
+            pos = profile.home
+        self._eid += 1
+        e = Emergency(f"E{self._eid}", pos, self.now(), profile, phone or (profile.phone if profile else ""),
+                      language or (profile.language if profile else "en"), source, booked_by)
+        e.times["sos"] = e.created
+        self.emergencies[e.id] = e
+        self.log(e, f"SOS received via {source}" + (f", booked by {booked_by}" if booked_by else ""))
+        t0 = time.time()
+        self.publish("dispatch", {"type": "sos", "emergency": self.emergency_json(e)})
+        self.metrics["sos_latency"].append(time.time() - t0)
+        return e
+
+    def sms_text(self, profile_id: str, pos: LatLng) -> str:
+        return f"SOS {profile_id} {pos[0]:.5f},{pos[1]:.5f}"
+
+    def sos_from_sms(self, sender: str, body: str) -> Emergency:
+        m = re.match(r"\s*SOS\s+(\S+)?\s*(-?\d+\.\d+)\s*,\s*(-?\d+\.\d+)", body, re.I)
+        if m:
+            return self.sos((float(m.group(2)), float(m.group(3))), m.group(1), sender, source="sms")
+        m = re.match(r"\s*SOS\s+(\S+)", body, re.I)
+        if m:
+            return self.sos(None, m.group(1), sender, source="sms")
+        raise ValueError("SMS not understood; expected 'SOS <profile id> <lat>,<lng>'")
+
+    def triage_and_dispatch(self, eid: str, t: Triage) -> Emergency:
+        e = self.emergencies[eid]
+        if e.status != "requested":
+            raise ValueError("already dispatched")
+        a = assess(t)
+        e.priority, e.needs, e.specialty = a["priority"], a["needs"], a["specialty"]
+        e.triage = {**t.__dict__, **a}
+        self.log(e, "No answer or unclear: treated as emergency" if a["unclear"]
+                 else f"Triage: {e.priority}, needs {e.needs}, {e.specialty}")
+        self._assign(e)
+        return e
+
+    def _assign(self, e: Emergency) -> None:
+        now = self.now()
+        dst = self.net.nearest_junction(e.pos)
+        options = []
+        for amb in self.ambulances.values():
+            if not suitable(amb, e.needs):
+                continue
+            r = self.router.fastest(self.net.nearest_junction(amb.pos), dst, now)
+            if r:
+                options.append((r.total_s, amb, r))
+        if not options and e.needs == "ALS":
+            # No advanced crew free: send the fastest basic one rather than nothing.
+            for amb in self.ambulances.values():
+                if amb.status == "available":
+                    r = self.router.fastest(self.net.nearest_junction(amb.pos), dst, now)
+                    if r:
+                        options.append((r.total_s, amb, r))
+            if options:
+                self.log(e, "No ALS free: nearest BLS sent")
+        if not options:
+            e.status = "waiting"
+            self.log(e, "No ambulance free: waiting")
+            self.publish("dispatch", {"type": "update", "emergency": self.emergency_json(e)})
+            return
+        options.sort(key=lambda o: o[0])
+        _, amb, route = options[0]
+        amb.status = "busy"
+        e.ambulance = amb.id
+        e.route, e.seg_idx, e.seg_progress = route, 0, 0.0
+        e.last_route_change = now
+        e.last_reroute_check = now
+        e.eta_s = route.total_s
+        self._plan(e)
+        e.status = "assigned"
+        e.times["assigned"] = now
+        self.log(e, f"Ambulance {amb.vehicle_no} assigned, ETA {round(route.total_s / 60, 1)} min")
+        self._rank(e)
+        self._broadcast(e)
+
+    def _rank(self, e: Emergency) -> None:
+        now = self.now()
+        src = self.net.nearest_junction(e.pos)
+        travel = {}
+        for h in self.hospitals.values():
+            if h.id in e.declined:
+                continue
+            r = self.router.fastest(src, h.junction, now)
+            if r:
+                travel[h.id] = r.total_s
+        e.ranking = rank_hospitals(list(self.hospitals.values()), e.specialty, travel, now)
+        if e.ranking and (e.hospital is None or e.hospital in e.declined):
+            self._request_hospital(e, e.ranking[0]["hospital"])
+
+    def _request_hospital(self, e: Emergency, hid: str) -> None:
+        e.hospital, e.hospital_status, e.hospital_requested_at = hid, "requested", self.now()
+        self.log(e, f"Pre-alert sent to {self.hospitals[hid].name}")
+        self.publish(f"hospital:{hid}", {"type": "request", "emergency": self.emergency_json(e, for_hospital=True)})
+
+    def hospital_answer(self, hid: str, eid: str, accept: bool) -> Emergency:
+        e = self.emergencies[eid]
+        h = self.hospitals[hid]
+        if e.hospital != hid:
+            raise ValueError("this hospital was not asked for this patient")
+        if accept:
+            e.hospital_status = "accepted"
+            h.accepted.add(eid)
+            self.log(e, f"{h.name} accepted the patient")
+        else:
+            e.declined.add(hid)
+            e.hospital_status = "declined"
+            self.log(e, f"{h.name} declined; asking the next hospital")
+            self._rank(e)
+            if e.status == "to_hospital" and e.hospital not in e.declined:
+                self._route_to(e, self.hospitals[e.hospital].junction, "Hospital changed")
+        self._broadcast(e)
+        return e
+
+    def set_beds(self, hid: str, free_beds: int, waiting_s: float | None = None) -> Hospital:
+        h = self.hospitals[hid]
+        h.free_beds = max(0, free_beds)
+        if waiting_s is not None:
+            h.waiting_s = waiting_s
+        h.beds_updated = self.now()
+        return h
+
+    def add_vitals(self, eid: str, readings: dict) -> dict:
+        e = self.emergencies[eid]
+        rec = {"t": self.now(), **readings}
+        e.vitals.append(rec)
+        if e.hospital:
+            self.publish(f"hospital:{e.hospital}", {"type": "vitals", "emergency": eid, "vitals": rec})
+        self.publish("dispatch", {"type": "vitals", "emergency": eid, "vitals": rec})
+        return rec
+
+    def set_status(self, eid: str, status: str) -> Emergency:
+        e = self.emergencies[eid]
+        if status not in STATUSES:
+            raise ValueError(f"unknown status {status}")
+        if status == "to_hospital" and e.status != "to_hospital":
+            self._leave_scene(e)
+        elif status in ("reached", "closed"):
+            self._finish(e, status)
+        else:
+            e.status = status
+            e.times[status] = self.now()
+        self._broadcast(e)
+        return e
+
+    # ---------------------------------------------------------------- reports
+    def report(self, sid: str, kind: str, by: str = "") -> None:
+        if sid not in self.net.segments:
+            raise ValueError("unknown segment")
+        if kind in ("block", "accident", "flooding", "procession"):
+            self.traffic.block(sid)
+        elif kind == "clear":
+            self.traffic.clear(sid)
+            self.incidents.pop(sid, None)
+        else:
+            raise ValueError("kind must be block, accident, flooding, procession or clear")
+        self.publish("dispatch", {"type": "report", "segment": sid, "kind": kind, "by": by})
+        if kind != "clear":
+            for e in self.emergencies.values():
+                if e.active and e.route and sid in e.route.segments[e.seg_idx + 1:]:
+                    self.check_reroute(e, force=True)
+
+    # ------------------------------------------------------------- movement
+    def ambulance_location(self, aid: str, pos: LatLng, heading: float = 0.0) -> None:
+        """Location from a real ambulance app: match it to the route."""
+        amb = self.ambulances[aid]
+        amb.pos, amb.heading, amb.last_update = pos, heading, self.now()
+        e = self._trip_of(aid)
+        if e and e.route:
+            along = e.route.polyline(self.net).project(pos)[0]
+            d = 0.0
+            for i, sid in enumerate(e.route.segments):
+                L = self.net.segments[sid].length_m
+                if along <= d + L or i == len(e.route.segments) - 1:
+                    e.seg_idx, e.seg_progress = i, min(L, along - d)
+                    break
+                d += L
+            self._after_move(e)
+
+    def _trip_of(self, aid: str) -> Emergency | None:
+        for e in self.emergencies.values():
+            if e.ambulance == aid and e.active:
+                return e
+        return None
+
+    def _advance_ambulance(self, e: Emergency, dt: float, now: float) -> None:
+        amb = self.ambulances[e.ambulance]
+        if e.status == "assigned":
+            e.status, e.times["on_the_way"] = "on_the_way", now
+            self.log(e, "Ambulance on the way")
+        if not e.route or not e.route.segments:
+            self._arrive(e)
+            return
+        left = dt
+        while left > 0 and e.seg_idx < len(e.route.segments):
+            sid = e.route.segments[e.seg_idx]
+            seg = self.net.segments[sid]
+            if e.seg_entry is None:
+                e.seg_entry = (now - (dt - left), travel_time_s(seg.length_m, self.traffic.predicted_speed(sid, now, 0)))
+            v = self.true_speed(sid, now) * 1.15 / 3.6  # ambulances move a bit faster than cars
+            need = (seg.length_m - e.seg_progress) / max(v, 0.5)
+            if need <= left:
+                left -= need
+                self._segment_done(e, sid, now - left)
+                e.seg_idx += 1
+                e.seg_progress = 0.0
+            else:
+                e.seg_progress += v * left
+                left = 0
+            amb.heading = seg.bearing
+        if e.seg_idx >= len(e.route.segments):
+            e.seg_idx = len(e.route.segments) - 1
+            e.seg_progress = self.net.segments[e.route.segments[-1]].length_m
+            self._arrive(e)
+            return
+        amb.pos = self._pos(e)
+        amb.last_update = now
+        self._after_move(e)
+
+    def _segment_done(self, e: Emergency, sid: str, t: float) -> None:
+        """Learn from the real ambulance time: tunes the ambulance factor and measures error."""
+        if not e.seg_entry:
+            return
+        t0, car_pred = e.seg_entry
+        actual = t - t0
+        e.seg_entry = None
+        if actual <= 0:
+            return
+        f = self.router.ambulance_factor
+        if sid in e.plan:  # forecast made when the route was planned, minutes before reaching this road
+            blend, naive = e.plan.pop(sid)
+            self.metrics["pred_err"].append(abs(blend - actual))
+            self.metrics["naive_err"].append(abs(naive - actual))
+        ratio = max(0.5, min(1.5, actual / car_pred))
+        self.router.ambulance_factor = 0.9 * f + 0.1 * ratio
+
+    def _plan(self, e: Emergency) -> None:
+        """Remember the travel-time forecast for each road ahead, to measure prediction error later."""
+        now, t, f = self.now(), 0.0, self.router.ambulance_factor
+        e.plan = {}
+        for i, sid in enumerate(e.route.segments):
+            if i < e.seg_idx:
+                continue
+            seg = self.net.segments[sid]
+            blend = self.router.seg_time(sid, now, t)
+            naive = travel_time_s(seg.length_m, self.traffic.current_speed(sid, now)[0]) * f
+            if i > e.seg_idx or e.seg_progress == 0:
+                e.plan[sid] = (blend, naive)
+            t += blend
+
+    def _pos(self, e: Emergency) -> LatLng:
+        sid = e.route.segments[e.seg_idx]
+        a, b = self.net.seg_line(sid)
+        return interpolate(a, b, e.seg_progress / self.net.segments[sid].length_m)
+
+    def along_m(self, e: Emergency) -> float:
+        return sum(self.net.segments[s].length_m for s in e.route.segments[:e.seg_idx]) + e.seg_progress
+
+    def _time_left_on_current(self, e: Emergency, now: float) -> float:
+        sid = e.route.segments[e.seg_idx]
+        seg = self.net.segments[sid]
+        frac = max(0.0, 1 - e.seg_progress / seg.length_m)
+        return self.router.seg_time(sid, now, 0) * frac
+
+    def _after_move(self, e: Emergency) -> None:
+        now = self.now()
+        first_left = self._time_left_on_current(e, now)
+        rest = e.route.segments[e.seg_idx + 1:]
+        seg_s, t = [], first_left
+        for sid in rest:
+            dt = self.router.seg_time(sid, now, t)
+            seg_s.append(dt)
+            t += dt
+        e.eta_s = t
+        # Police at junctions about 90 s ahead.
+        etas = alerts.junction_etas(e.route.junctions[e.seg_idx + 1:], seg_s, first_left)
+        police = {j for j, jn in self.net.junctions.items() if jn.police_post}
+        for j in alerts.police_to_notify(etas, police, e.notified_police):
+            e.notified_police.add(j)
+            self._send_alert(e, j, "police", f"Ambulance {self.ambulances[e.ambulance].vehicle_no} reaching "
+                             f"{self.net.junctions[j].name} in about {round(etas[j])} s. Please clear the way.",
+                             extra={"eta_s": round(etas[j]), "junction": j})
+        # Drivers ahead on the route.
+        line = e.route.polyline(self.net)
+        along = self.along_m(e)
+        for car in self.cars.values():
+            if car.parked:
+                continue
+            key = car.id
+            if alerts.driver_should_alert(line, along, car.pos, car.heading, key in e.alerted_drivers):
+                e.alerted_drivers.add(key)
+                self._send_alert(e, car.id, "driver", "Ambulance behind you. Please move to the left.")
+        if now - e.last_reroute_check >= REROUTE_EVERY_S:
+            self.check_reroute(e)
+        self._broadcast(e)
+
+    def _send_alert(self, e: Emergency, receiver: str, kind: str, message: str, extra: dict | None = None) -> None:
+        rec = AlertRecord(len(self.alerts) + 1, e.id, receiver, kind, self.now(), message=message)
+        if self.cars.get(receiver, None) is not None and self.cars[receiver].simulated:
+            rec.received = rec.sent + self.rng.uniform(0.3, 1.5)  # simulated phone delivery delay
+        self.alerts.append(rec)
+        channel = f"police:{receiver}" if kind == "police" else f"driver:{receiver}"
+        payload = {"type": "alert", "alert_id": rec.id, "message": message, "sent": rec.sent, **(extra or {})}
+        if kind == "police":
+            payload["emergency"] = self.emergency_json(e, for_police=True)
+        self.publish(channel, payload)
+        self.publish("dispatch", {"type": "alert", "kind": kind, "receiver": receiver, "emergency": e.id})
+
+    def ack_alert(self, alert_id: int) -> None:
+        for a in self.alerts:
+            if a.id == alert_id and a.received is None:
+                a.received = self.now()
+
+    # ------------------------------------------------------------- rerouting
+    def check_reroute(self, e: Emergency, force: bool = False) -> bool:
+        now = self.now()
+        e.last_reroute_check = now
+        if not e.route or not e.route.segments or e.status not in ("assigned", "on_the_way", "to_hospital"):
+            return False
+        nxt_j = e.route.junctions[e.seg_idx + 1]
+        dst = e.route.junctions[-1]
+        current_rest = e.route.segments[e.seg_idx + 1:]
+        first_left = self._time_left_on_current(e, now)
+        if not current_rest:
+            return False
+        blocked = any(s in self.traffic.blocked for s in current_rest)
+        current = self.router.evaluate(current_rest, e.route.junctions[e.seg_idx + 1:], now, first_left)
+        options = self.router.alternatives(nxt_j, dst, now, k=4, start_offset_s=first_left)
+        options = [o for o in options if o.segments != current_rest]
+        if not options:
+            return False
+        best = options[0]
+        current_s = float("inf") if blocked else current.total_s
+        if not should_reroute(current_s, best.total_s, blocked, now - e.last_route_change):
+            return False
+        cur_seg = self.net.segments[e.route.segments[e.seg_idx]]
+        to_next = cur_seg.length_m - e.seg_progress
+        if not blocked and divergence_distance_m(self.net, current_rest, best.segments, to_next) < MIN_TURN_NOTICE_M:
+            return False  # too late to tell the driver; try again next check
+        saved = (current.total_s - best.total_s) if not blocked else None
+        e.route = Route([e.route.segments[e.seg_idx]] + best.segments,
+                        [e.route.junctions[e.seg_idx]] + best.junctions, best.total_s)
+        e.seg_idx = 0
+        e.last_route_change = now
+        self._plan(e)
+        msg = "Road ahead blocked. New route." if blocked else f"New route, saves {max(1, round(saved / 60))} minutes."
+        self.log(e, msg)
+        self.publish(f"ambulance:{e.ambulance}", {"type": "voice", "message": msg})
+        self.publish(f"track:{e.code}", {"type": "voice", "message": msg})
+        e.alerted_drivers.clear()  # new road: drivers on it have not heard yet
+        self._broadcast(e)
+        return True
+
+    def _route_to(self, e: Emergency, dst: str, reason: str) -> None:
+        now = self.now()
+        start = self.net.nearest_junction(self.ambulances[e.ambulance].pos)
+        r = self.router.fastest(start, dst, now)
+        if r is None:
+            self.log(e, "No route found")
+            return
+        if not r.segments:  # already there
+            r = Route([], [start], 0.0)
+        e.route, e.seg_idx, e.seg_progress = r, 0, 0.0
+        e.last_route_change = now
+        e.notified_police.clear()
+        e.alerted_drivers.clear()
+        e.eta_s = r.total_s
+        self._plan(e)
+        self.log(e, f"{reason}: ETA {round(r.total_s / 60, 1)} min")
+
+    def _arrive(self, e: Emergency) -> None:
+        now = self.now()
+        amb = self.ambulances[e.ambulance]
+        if e.status in ("assigned", "on_the_way"):
+            e.status, e.times["arrived"] = "arrived", now
+            amb.pos = self.net.junctions[e.route.junctions[-1]].pos
+            e.scene_until = now + ON_SCENE_S
+            e.eta_s = 0
+            self.log(e, "Ambulance arrived at patient")
+        elif e.status == "to_hospital":
+            self._finish(e, "reached")
+        self._broadcast(e)
+
+    def _leave_scene(self, e: Emergency) -> None:
+        e.status, e.times["to_hospital"] = "to_hospital", self.now()
+        self._rank(e)
+        if not e.ranking:  # every hospital declined: start again and let the dispatcher phone them
+            e.declined.clear()
+            e.hospital = None
+            self.log(e, "All hospitals declined: dispatcher to phone hospitals")
+            self._rank(e)
+        if e.hospital:
+            self._route_to(e, self.hospitals[e.hospital].junction, f"Going to {self.hospitals[e.hospital].name}")
+
+    def _finish(self, e: Emergency, status: str) -> None:
+        now = self.now()
+        e.status = status
+        e.times[status] = now
+        if e.ambulance:
+            amb = self.ambulances[e.ambulance]
+            amb.status = "available"
+            if e.hospital and status == "reached":
+                amb.pos = self.net.junctions[self.hospitals[e.hospital].junction].pos
+                h = self.hospitals[e.hospital]
+                h.free_beds = max(0, h.free_beds - 1)
+                h.beds_updated = now
+        e.eta_s = 0
+        self.log(e, "Reached hospital" if status == "reached" else "Trip closed")
+        self.publish(f"track:{e.code}", {"type": "ended"})
+        # Anyone waiting for an ambulance can now get this one.
+        for other in self.emergencies.values():
+            if other.status == "waiting":
+                self._assign(other)
+
+    # ----------------------------------------------------------- simulation
+    def tick(self, dt: float) -> None:
+        now = self.now()
+        if not self.simulate:
+            for e in list(self.emergencies.values()):
+                self._auto_steps(e, now)
+            return
+        self._move_cars(dt, now)
+        if now - self._last_map >= 60:  # map service live traffic, main roads only, a minute late
+            self._last_map = now
+            for sid, seg in self.net.segments.items():
+                if seg.free_flow_kmph >= 50:
+                    self.traffic.set_map_speed(sid, self.true_speed(sid, now) * self.rng.uniform(0.9, 1.1), now)
+        self.estimates = self.traffic.estimate_all(now)
+        if now - self._last_usual >= 300:
+            self._last_usual = now
+            for sid, est in self.estimates.items():
+                if est.source == "probes":
+                    self.traffic.record_usual(sid, now, est.speed_kmph, alpha=0.05)
+        for e in list(self.emergencies.values()):
+            if e.ambulance and e.status in ("assigned", "on_the_way", "to_hospital"):
+                self._advance_ambulance(e, dt, now)
+            self._auto_steps(e, now)
+        self.publish("dispatch", {"type": "tick", "t": now})
+
+    def _auto_steps(self, e: Emergency, now: float) -> None:
+        if e.status == "requested" and now - e.created >= AUTO_DISPATCH_S:
+            self.log(e, "No call-back answer in time")
+            self.triage_and_dispatch(e.id, Triage(answered=False))
+        if e.status == "arrived" and self.simulate and now >= e.scene_until:
+            self._leave_scene(e)
+            self._broadcast(e)
+        if e.hospital_status == "requested" and now - e.hospital_requested_at >= AUTO_ACCEPT_S:
+            if self.simulate:
+                self.hospital_answer(e.hospital, e.id, True)
+        if self.simulate and e.status == "to_hospital" and (not e.vitals or now - e.vitals[-1]["t"] >= 60):
+            self.add_vitals(e.id, self._sim_vitals(e))
+
+    def _sim_vitals(self, e: Emergency) -> dict:
+        r = self.rng
+        cardiac = e.specialty == "cardiology"
+        return {"spo2": r.randint(88, 95) if cardiac else r.randint(94, 99), "pulse": r.randint(95, 125) if cardiac else r.randint(70, 100),
+                "bp": f"{r.randint(100, 160)}/{r.randint(60, 100)}", "resp_rate": r.randint(14, 26),
+                "temp_c": round(r.uniform(36.4, 38.2), 1), "consciousness": "Alert" if e.triage.get("conscious") is not False else "Responds to pain",
+                "sugar_mgdl": r.randint(80, 220), "ecg": "ST elevation (to confirm)" if cardiac else "Sinus rhythm",
+                "simulated": True}
+
+    def _move_cars(self, dt: float, now: float) -> None:
+        for car in self.cars.values():
+            if not car.simulated:
+                continue
+            if car.parked:
+                if now - car.last_probe >= 5:
+                    car.last_probe = now
+                    self.traffic.add_probe(car.route[0], car.id, self.rng.uniform(0, 4), now)
+                continue
+            if not car.route:
+                car.route = self._random_route(self.net.nearest_junction(car.pos))
+                car.progress = 0.0
+                if not car.route:
+                    continue
+            sid = car.route[0]
+            seg = self.net.segments[sid]
+            v = self.true_speed(sid, now) * car.factor / 3.6
+            car.progress += v * dt
+            car.speed_kmph = v * 3.6
+            car.heading = seg.bearing
+            if car.progress >= seg.length_m:
+                car.progress -= seg.length_m
+                car.route.pop(0)
+                if not car.route:
+                    car.pos = self.net.junctions[seg.end].pos
+                    continue
+                sid = car.route[0]
+                seg = self.net.segments[sid]
+                car.progress = min(car.progress, seg.length_m)
+            a, b = self.net.seg_line(sid)
+            car.pos = interpolate(a, b, car.progress / seg.length_m)
+            if now - car.last_probe >= 2:
+                car.last_probe = now
+                self.traffic.add_probe(sid, car.id, max(0.0, car.speed_kmph * self.rng.uniform(0.9, 1.1)), now)
+
+    def driver_update(self, did: str, pos: LatLng, heading: float, speed_kmph: float) -> list[dict]:
+        """A real driver app sends its speed; returns any alerts it should speak."""
+        now = self.now()
+        car = self.cars.get(did) or Car(did, pos, simulated=False)
+        car.pos, car.heading, car.speed_kmph, car.simulated = pos, heading, speed_kmph, False
+        self.cars[did] = car
+        sid = self.net.match(pos, heading if speed_kmph > 5 else None)
+        if sid:
+            self.traffic.add_probe(sid, did, speed_kmph, now)
+        out = []
+        for e in self.emergencies.values():
+            if e.active and e.route and e.status in ("on_the_way", "to_hospital", "assigned"):
+                if alerts.driver_should_alert(e.route.polyline(self.net), self.along_m(e), pos, heading,
+                                              did in e.alerted_drivers):
+                    e.alerted_drivers.add(did)
+                    self._send_alert(e, did, "driver", "Ambulance behind you. Please move to the left.")
+                    out.append({"alert_id": self.alerts[-1].id, "message": self.alerts[-1].message})
+        return out
+
+    async def run(self, real_interval: float = 0.5) -> None:
+        last = self.now()
+        while True:
+            await asyncio.sleep(real_interval)
+            now = self.now()
+            try:
+                self.tick(now - last)
+            except Exception as exc:  # keep the server alive; show the error in logs
+                print("tick error:", repr(exc))
+            last = now
+
+    # ---------------------------------------------------------- serialising
+    def _broadcast(self, e: Emergency) -> None:
+        self.publish(f"track:{e.code}", {"type": "update", "trip": self.track_json(e)})
+        self.publish("dispatch", {"type": "update", "emergency": self.emergency_json(e)})
+        if e.hospital:
+            self.publish(f"hospital:{e.hospital}", {"type": "update", "emergency": self.emergency_json(e, for_hospital=True)})
+        if e.ambulance:
+            self.publish(f"ambulance:{e.ambulance}", {"type": "update", "emergency": self.emergency_json(e)})
+
+    def _amb_json(self, a: Ambulance) -> dict:
+        return {"id": a.id, "vehicle_no": a.vehicle_no, "type": a.type, "pos": list(a.pos), "status": a.status,
+                "heading": a.heading, "crew_phone": a.crew_phone, "last_update": a.last_update}
+
+    def emergency_json(self, e: Emergency, for_hospital: bool = False, for_police: bool = False) -> dict:
+        d = {
+            "id": e.id, "status": e.status, "priority": e.priority, "needs": e.needs, "specialty": e.specialty,
+            "pos": list(e.pos), "ambulance": self._amb_json(self.ambulances[e.ambulance]) if e.ambulance else None,
+            "hospital": e.hospital, "hospital_status": e.hospital_status,
+            "eta_s": round(e.eta_s), "route": e.route.to_json(self.net) if e.route else None,
+            "along_m": round(self.along_m(e)) if e.route else 0, "created": e.created,
+        }
+        if for_police:
+            return d
+        d.update({"vitals": e.vitals[-5:], "triage": e.triage, "language": e.language})
+        p = e.profile
+        if p and p.consent:
+            d["profile"] = {"id": p.id, "name": p.name, "blood_group": p.blood_group, "allergies": p.allergies,
+                            "conditions": p.conditions, "medicines": p.medicines,
+                            "landmark": p.landmark, "photo_url": p.photo_url}
+        if for_hospital:
+            return d
+        d.update({"caller_phone": e.caller_phone, "source": e.source, "booked_by": e.booked_by,
+                  "ranking": e.ranking, "events": e.events[-12:], "code": e.code,
+                  "alerts": {"drivers": sum(1 for a in self.alerts if a.emergency == e.id and a.kind == "driver"),
+                             "police": sorted({a.receiver for a in self.alerts if a.emergency == e.id and a.kind == "police"})}})
+        if p and p.consent:
+            d["profile"].update({"contact": f"{p.contact_name} {p.contact_phone}", "address": p.address})
+        return d
+
+    def track_json(self, e: Emergency) -> dict:
+        amb = self.ambulances[e.ambulance] if e.ambulance else None
+        h = self.hospitals.get(e.hospital) if e.hospital else None
+        return {
+            "status": e.status, "eta_s": round(e.eta_s), "language": e.language,
+            "patient_pos": list(e.pos),
+            "ambulance": {"vehicle_no": amb.vehicle_no, "pos": list(amb.pos), "heading": amb.heading,
+                          "crew_phone": amb.crew_phone, "last_update": amb.last_update} if amb else None,
+            "route": e.route.to_json(self.net)["points"] if e.route else [],
+            "along_m": round(self.along_m(e)) if e.route else 0,
+            "hospital": {"name": h.name, "pos": list(self.net.junctions[h.junction].pos)} if h else None,
+            "server_time": self.now(),
+        }
+
+    def network_json(self) -> dict:
+        return {
+            "junctions": [{"id": j.id, "pos": list(j.pos), "police": j.police_post, "name": j.name}
+                          for j in self.net.junctions.values()],
+            "segments": [{"id": s.id, "start": s.start, "end": s.end, "free_flow": s.free_flow_kmph,
+                          "length_m": round(s.length_m)} for s in self.net.segments.values()],
+        }
+
+    def state_json(self) -> dict:
+        now = self.now()
+        est = self.estimates or self.traffic.estimate_all(now)
+        return {
+            "time": now, "speed": self.clock.speed,
+            "traffic": {sid: {"v": x.speed_kmph, "status": x.status, "src": x.source, "n": x.vehicles}
+                        for sid, x in est.items()},
+            "ambulances": [self._amb_json(a) for a in self.ambulances.values()],
+            "hospitals": [{"id": h.id, "name": h.name, "junction": h.junction, "pos": list(self.net.junctions[h.junction].pos),
+                           "specialties": sorted(h.specialties), "free_beds": h.free_beds, "waiting_s": h.waiting_s,
+                           "beds_updated": h.beds_updated} for h in self.hospitals.values()],
+            "emergencies": [self.emergency_json(e) for e in self.emergencies.values() if e.status != "closed"],
+            "cars": [{"id": c.id, "pos": list(c.pos), "parked": c.parked} for c in self.cars.values()],
+            "profiles": [{"id": p.id, "name": p.name} for p in self.profiles.values()],
+        }
+
+    def metrics_json(self) -> dict:
+        def mean(x):
+            return round(sum(x) / len(x), 2) if x else None
+        delays = [a.received - a.sent for a in self.alerts if a.received is not None]
+        return {
+            "sos_to_dispatcher_s": mean(self.metrics["sos_latency"]),
+            "alert_delay_s": mean(delays),
+            "alerts_sent": len(self.alerts),
+            "alerts_by_kind": {k: sum(1 for a in self.alerts if a.kind == k) for k in ("driver", "police")},
+            "segment_time_mae_blend_s": mean(self.metrics["pred_err"]),
+            "segment_time_mae_current_only_s": mean(self.metrics["naive_err"]),
+            "ambulance_factor": round(self.router.ambulance_factor, 3),
+            "segments_measured": len(self.metrics["pred_err"]),
+        }
+
+    def nearest_segment(self, pos: LatLng) -> str | None:
+        return self.net.match(pos, None, max_off_m=80)
+
+    def distance_to_patient(self, e: Emergency) -> float:
+        return distance_m(self.ambulances[e.ambulance].pos, e.pos) if e.ambulance else 0.0
+
+
+def segment_polyline(net: RoadNetwork, sid: str) -> Polyline:
+    return Polyline(list(net.seg_line(sid)))

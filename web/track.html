@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Track ambulance</title><link rel="stylesheet" href="style.css"></head>
+<body><script src="common.js"></script>
+<main class="phone">
+  <div class="card">
+    <div class="row" style="justify-content:space-between"><h2 style="margin:0">🚑 <span id="title"></span></h2><span id="langbox"></span></div>
+    <div id="info"></div>
+  </div>
+  <div class="mapbox" style="position:static"><div id="map"></div></div>
+</main>
+<script>
+const code = new URLSearchParams(location.search).get("code");
+const STEPS = ["assigned", "on_the_way", "arrived", "to_hospital", "reached"];
+let map, trip = null, ended = false, lastRecv = Date.now() / 1000;
+
+async function init() {
+  $("#langbox").append(langPicker(draw));
+  map = new CityMap($("#map"), await api("/api/network"), { markerScale: 2 });
+  if (!code) { ended = true; draw(); return; }
+  live(`/ws/track/${code}`, (m) => {
+    lastRecv = Date.now() / 1000; // if the network drops, the age keeps counting
+    if (m.type === "update") { trip = m.trip; draw(); }
+    if (m.type === "ended") { ended = true; trip && (trip.status = "reached"); draw(); }
+  }, (ev) => { if (ev.code === 4404) { ended = true; draw(); return false; } });
+  setInterval(draw, 1000); // keep "last update ... ago" ticking
+}
+
+function draw() {
+  $("#title").textContent = t("vehicle");
+  const info = $("#info");
+  info.innerHTML = "";
+  if (ended && !trip) { info.append(h("p", {}, t("ended"))); return; }
+  if (!trip) { info.append(h("p", { class: "muted" }, "Connecting…")); return; }
+  const idx = STEPS.indexOf(trip.status);
+  info.append(
+    h("div", { class: "big-eta" }, trip.eta_s && trip.status !== "arrived" ? fmtEta(trip.eta_s) : t("st_" + trip.status)),
+    h("div", { class: "muted" }, trip.status === "to_hospital" && trip.hospital ? `${t("eta")} · ${trip.hospital.name}` : t("eta")),
+    h("div", { class: "steps" }, ...STEPS.map((s, i) => h("span", { class: i < idx ? "done" : i === idx ? "now" : "" }, t("st_" + s)))));
+  if (trip.ambulance) {
+    const age = Math.max(0, Math.round(trip.server_time - trip.ambulance.last_update + (Date.now() / 1000 - lastRecv)));
+    info.append(h("div", { class: "kv" },
+      h("b", {}, t("vehicle")), trip.ambulance.vehicle_no,
+      h("b", {}, t("lastUpdate")), `${age} s ${t("ago")}${age > 15 ? " ⚠️" : ""}`),
+      h("div", { class: "row" }, h("a", { class: "btn primary", href: `tel:${trip.ambulance.crew_phone}` }, `📞 ${t("callCrew")}`)));
+    map.marker("amb", "ambulance", trip.ambulance.pos, "", { heading: trip.ambulance.heading });
+  }
+  if (ended) info.append(h("p", {}, t("ended")));
+  map.marker("pt", "patient", trip.patient_pos, "");
+  if (trip.hospital) map.marker("hsp", "hospital", trip.hospital.pos, trip.hospital.name.split(" ")[0]);
+  map.setRoutes([{ points: trip.route }]);
+}
+init();
+</script></body></html>

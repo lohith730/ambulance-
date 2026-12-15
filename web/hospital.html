@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hospital dashboard – Smart Ambulance</title><link rel="stylesheet" href="style.css"></head>
+<body><script src="common.js"></script><script>document.body.prepend(nav("hospital.html"))</script>
+<main>
+  <div class="card"><div class="row">
+    <label>Hospital <select id="hsp"></select></label>
+    <label>Free beds <input id="beds" type="number" min="0" style="width:80px"></label>
+    <label>Typical wait (min) <input id="wait" type="number" min="0" style="width:80px"></label>
+    <button class="primary" id="saveBeds">Update</button>
+    <span class="muted" id="bedsInfo"></span>
+  </div>
+  <p class="muted">Unanswered requests are accepted automatically after 45 s in this simulation. In the pilot, staff accept or decline here.</p></div>
+  <div id="incoming"></div>
+</main>
+<script>
+let hid, sock;
+async function init() {
+  const st = await api("/api/state");
+  const sel = $("#hsp");
+  sel.append(...st.hospitals.map((x) => h("option", { value: x.id }, x.name)));
+  sel.value = localStorage.getItem("hsp") || "H1";
+  sel.onchange = () => { localStorage.setItem("hsp", sel.value); start(); };
+  $("#saveBeds").onclick = async () => {
+    await api(`/api/hospitals/${hid}/beds`, { free_beds: Number($("#beds").value), waiting_s: Number($("#wait").value) * 60 });
+    loadBeds(true);
+  };
+  start();
+  setInterval(refresh, 1500);
+}
+function start() {
+  hid = $("#hsp").value;
+  sock && sock.stop();
+  sock = live(`/ws/hospital/${hid}`, (m) => {
+    if (m.type === "request") speak("New patient pre alert");
+    refresh();
+  });
+  loadBeds(true);
+  refresh();
+}
+async function loadBeds(fill) {
+  const st = await api("/api/state");
+  const me = st.hospitals.find((x) => x.id === hid);
+  if (fill) { $("#beds").value = me.free_beds; $("#wait").value = Math.round(me.waiting_s / 60); }
+  $("#bedsInfo").textContent = `Last updated ${fmtTime(me.beds_updated)} · specialties: ${me.specialties.join(", ")}`;
+  return st;
+}
+async function refresh() {
+  const st = await loadBeds(false);
+  const mine = st.emergencies.filter((e) => e.hospital === hid && !["closed"].includes(e.status));
+  const box = $("#incoming");
+  box.innerHTML = "";
+  if (!mine.length) box.append(h("div", { class: "card" }, h("p", { class: "muted" }, "No ambulances coming to this hospital.")));
+  for (const e of mine) {
+    const p = e.profile;
+    const card = h("div", { class: "card" },
+      h("div", { class: "row" }, h("h2", { style: "margin:0" }, e.id), h("span", { class: `pill ${e.priority}` }, e.priority),
+        h("span", { class: "pill" }, e.status.replace(/_/g, " ")), h("span", { class: "pill" }, e.hospital_status),
+        h("b", {}, e.status === "to_hospital" ? `ETA ${fmtEta(e.eta_s)}` : e.status === "reached" ? "Arrived" : "Ambulance still going to patient")),
+      h("div", { class: "kv" },
+        h("b", {}, "Needs"), `${e.specialty} · ${e.needs}`,
+        h("b", {}, "Patient"), p ? `${p.name} · ${p.blood_group}` : "No profile shared",
+        p && h("b", {}, "Allergies"), p && (p.allergies || "none recorded"),
+        p && h("b", {}, "Conditions"), p && p.conditions,
+        p && h("b", {}, "Medicines"), p && p.medicines,
+        h("b", {}, "Ambulance"), e.ambulance ? `${e.ambulance.vehicle_no} (${e.ambulance.type})` : "–"));
+    if (e.hospital_status === "requested")
+      card.append(h("div", { class: "row" },
+        h("button", { class: "ok", onclick: () => api(`/api/hospitals/${hid}/accept/${e.id}`, {}).then(refresh) }, "Accept patient"),
+        h("button", { class: "danger", onclick: () => api(`/api/hospitals/${hid}/decline/${e.id}`, {}).then(refresh) }, "Decline (no bed / specialist)")));
+    if (e.vitals.length) {
+      card.append(h("h3", {}, "Vitals from the ambulance"), h("table", { class: "vitals" },
+        h("tr", {}, ...["Time", "SpO2", "Pulse", "BP", "Resp", "Temp", "Consc.", "Sugar", "ECG"].map((x) => h("th", {}, x))),
+        ...[...e.vitals].reverse().map((v) => h("tr", {}, h("td", {}, fmtTime(v.t)), h("td", {}, v.spo2 ?? "–"), h("td", {}, v.pulse ?? "–"),
+          h("td", {}, v.bp ?? "–"), h("td", {}, v.resp_rate ?? "–"), h("td", {}, v.temp_c ?? "–"), h("td", {}, v.consciousness ?? "–"),
+          h("td", {}, v.sugar_mgdl ?? "–"), h("td", {}, (v.ecg ?? "–") + (v.simulated ? " (sim)" : ""))))));
+    }
+    box.append(card);
+  }
+}
+init();
+</script></body></html>
