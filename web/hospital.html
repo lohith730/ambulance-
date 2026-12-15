@@ -16,10 +16,12 @@
 <script>
 let hid, sock;
 async function init() {
+  const me = await signInFor(["hospital", "dispatcher"]);
   const st = await api("/api/state");
   const sel = $("#hsp");
   sel.append(...st.hospitals.map((x) => h("option", { value: x.id }, x.name)));
   sel.value = localStorage.getItem("hsp") || "H1";
+  if (me.role === "hospital") { sel.value = me.scope; sel.disabled = true; }  // staff see their own hospital only
   sel.onchange = () => { localStorage.setItem("hsp", sel.value); start(); };
   $("#saveBeds").onclick = async () => {
     await api(`/api/hospitals/${hid}/beds`, { free_beds: Number($("#beds").value), waiting_s: Number($("#wait").value) * 60 });

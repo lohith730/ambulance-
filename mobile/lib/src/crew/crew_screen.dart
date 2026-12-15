@@ -35,7 +35,6 @@ class _CrewScreenState extends State<CrewScreen> {
     try {
       final list = (await s.api.get('/api/ambulances') as List).cast<Map<String, dynamic>>();
       setState(() => ambulances = list);
-      if (s.settings.ambulanceId == null && list.isNotEmpty) s.settings.ambulanceId = list.first['id'] as String;
       _connect();
     } catch (e) {
       setState(() => error = '${s.t('offline')}: $e');
@@ -44,7 +43,7 @@ class _CrewScreenState extends State<CrewScreen> {
 
   void _connect() {
     final s = AppScope.of(context);
-    final id = s.settings.ambulanceId;
+    final id = s.session?.scope; // the crew account belongs to one ambulance
     ch?.close();
     poll?.cancel();
     if (id == null) return;
@@ -63,7 +62,7 @@ class _CrewScreenState extends State<CrewScreen> {
   Future<void> _refresh() async {
     final s = AppScope.of(context);
     try {
-      final t = await s.api.get('/api/ambulances/${s.settings.ambulanceId}/trip');
+      final t = await s.api.get('/api/ambulances/${s.session?.scope}/trip');
       if (mounted) {
         setState(() {
           trip = t as Map<String, dynamic>?;
@@ -96,7 +95,7 @@ class _CrewScreenState extends State<CrewScreen> {
       // Every 1 to 2 seconds is enough for smooth tracking.
       if (DateTime.now().difference(_lastSent) < const Duration(milliseconds: 1500)) return;
       _lastSent = DateTime.now();
-      s.api.post('/api/ambulances/${s.settings.ambulanceId}/location',
+      s.api.post('/api/ambulances/${s.session?.scope}/location',
           {'lat': f.lat, 'lng': f.lng, 'heading': f.heading, 'speed_kmph': f.speedKmph}).catchError((_) => null);
     }, onError: (e) => setState(() => gpsError = '$e'));
   }
@@ -124,21 +123,11 @@ class _CrewScreenState extends State<CrewScreen> {
     final s = AppScope.of(context);
     final t = trip;
     return ListView(padding: const EdgeInsets.all(16), children: [
-      Row(children: [
-        const Text('Ambulance: '),
-        Expanded(
-          child: DropdownButton<String>(
-            isExpanded: true,
-            value: ambulances.any((a) => a['id'] == s.settings.ambulanceId) ? s.settings.ambulanceId : null,
-            items: [for (final a in ambulances) DropdownMenuItem(value: a['id'] as String, child: Text('${a['vehicle_no']} (${a['type']})'))],
-            onChanged: (v) {
-              s.settings.ambulanceId = v;
-              setState(() => trip = null);
-              _connect();
-            },
-          ),
-        ),
-      ]),
+      Builder(builder: (_) {
+        final mine = ambulances.where((a) => a['id'] == s.session?.scope).firstOrNull;
+        return Text('Ambulance: ${mine == null ? s.session?.scope ?? '' : '${mine['vehicle_no']} (${mine['type']})'}',
+            style: const TextStyle(fontWeight: FontWeight.w600));
+      }),
       SwitchListTile(
         contentPadding: EdgeInsets.zero,
         title: const Text('Share this phone\'s GPS'),

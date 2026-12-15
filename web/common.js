@@ -2,24 +2,146 @@
 
 const API = location.origin;
 
-async function api(path, body, method) {
+// ---- sign-in ----------------------------------------------------------------
+// Each screen says which roles may use it. Sign-ins are kept per role, so the demo can switch
+// between screens without signing in again each time.
+const PAGE = { roles: [] };
+let signingIn = null;
+
+function sessions() {
+  try { return JSON.parse(localStorage.getItem("sessions") || "{}"); } catch { return {}; }
+}
+function session() {
+  const all = sessions();
+  for (const r of PAGE.roles) if (all[r]) return all[r];
+  return null;
+}
+function saveSession(x) {
+  const all = sessions();
+  all[x.role] = x;
+  localStorage.setItem("sessions", JSON.stringify(all));
+}
+function dropSession() {
+  const all = sessions();
+  for (const r of PAGE.roles) delete all[r];
+  localStorage.setItem("sessions", JSON.stringify(all));
+}
+
+async function signInFor(roles) {
+  PAGE.roles = roles;
+  if (!session()) await signIn();
+  showWho();
+  return session();
+}
+
+function signIn() {
+  if (!signingIn) signingIn = doSignIn().finally(() => { signingIn = null; });
+  return signingIn;
+}
+
+async function doSignIn() {
+  if (PAGE.roles.includes("driver")) {  // anonymous: a random id, linked to nobody
+    saveSession(await rawApi("/api/auth/driver", {}));
+    return;
+  }
+  const cfg = await rawApi("/api/auth/config").catch(() => ({}));
+  const patientPage = PAGE.roles.includes("patient");
+  return new Promise((resolve) => {
+    const err = h("p", { class: "signin-err" });
+    const box = h("div", { class: "card signin" });
+    const veil = h("div", { class: "signin-veil" }, box);
+    const done = (x) => { saveSession(x); veil.remove(); resolve(); };
+    const fail = (e) => { err.textContent = e.message; };
+    if (patientPage) {
+      const phone = h("input", { type: "tel", placeholder: "Mobile number", autocomplete: "tel" });
+      const code = h("input", { inputmode: "numeric", placeholder: "6-digit code", autocomplete: "one-time-code" });
+      const hint = h("p", { class: "muted" });
+      const step2 = h("div", { hidden: true }, h("label", {}, "Code ", code),
+        h("button", { class: "primary", onclick: () => rawApi("/api/auth/otp/verify", { phone: phone.value, code: code.value }).then(done, fail) }, "Sign in"));
+      box.append(h("h2", {}, "Sign in with your phone"),
+        h("label", {}, "Mobile ", phone),
+        h("button", { onclick: async () => {
+          try {
+            const r = await rawApi("/api/auth/otp", { phone: phone.value });
+            step2.hidden = false; err.textContent = "";
+            hint.textContent = r.demo_code ? `Demo: no SMS is sent. Your code is ${r.demo_code}.` : "We sent a code by SMS.";
+            code.focus();
+          } catch (e) { fail(e); }
+        } }, "Send code"),
+        step2, hint, err,
+        cfg.demo ? h("p", { class: "muted" }, "Demo profiles: Ravi Kumar 98480 00001 (his contact: 98480 00002), Fatima Begum 98480 00011.") : null);
+      if (!cfg.sms_signin) err.textContent = "Phone sign-in is not set up on this server. In an emergency call 108.";
+    } else {
+      const user = h("input", { autocomplete: "username", placeholder: "User name" });
+      const pw = h("input", { type: "password", autocomplete: "current-password", placeholder: "Password" });
+      const go = () => rawApi("/api/auth/login", { user: user.value, password: pw.value }).then((x) => {
+        if (!PAGE.roles.includes(x.role)) return fail(new Error(`This screen is for ${PAGE.roles.join(" or ")} accounts.`));
+        done(x);
+      }, fail);
+      pw.addEventListener("keydown", (ev) => { if (ev.key === "Enter") go(); });
+      box.append(h("h2", {}, "Staff sign-in"), h("label", {}, "User ", user), h("label", {}, "Password ", pw),
+        h("button", { class: "primary", onclick: go }, "Sign in"), err,
+        cfg.demo ? h("p", { class: "muted" }, demoHint()) : null);
+    }
+    document.body.append(veil);
+    box.querySelector("input").focus();
+  });
+}
+
+function demoHint() {
+  const ex = { dispatcher: "dispatcher", hospital: "hospital-H1", crew: "crew-A1", police: "police-<junction id>" };
+  return `Demo accounts (simulated city only): ${PAGE.roles.map((r) => ex[r]).filter(Boolean).join(", ")}; password "demo".`;
+}
+
+function showWho() {
+  const s = session(), n = $("nav.top");
+  if (!s || !n || s.role === "driver") return;
+  n.querySelector(".who")?.remove();
+  n.append(h("span", { class: "who" }, `${s.name || s.scope} · `,
+    h("a", { href: "#", onclick: (ev) => { ev.preventDefault(); dropSession(); location.reload(); } }, "Sign out")));
+}
+
+async function rawApi(path, body, method, token) {
   const opts = { method: method || (body === undefined ? "GET" : "POST"), headers: {} };
   if (body !== undefined) {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
   }
+  if (token) opts.headers.Authorization = `Bearer ${token}`;
   const r = await fetch(API + path, opts);
   const data = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(data.detail || r.statusText);
+  if (!r.ok) {
+    const e = new Error(data.detail || r.statusText);
+    e.status = r.status;
+    throw e;
+  }
   return data;
+}
+
+async function api(path, body, method) {
+  try {
+    return await rawApi(path, body, method, session()?.token);
+  } catch (e) {
+    if (e.status !== 401 || !PAGE.roles.length) throw e;
+    dropSession();  // expired or signed out elsewhere: sign in again, then retry once
+    await signIn();
+    showWho();
+    return rawApi(path, body, method, session()?.token);
+  }
 }
 
 function live(path, onMessage, onClose) {
   let ws, stopped = false;
   const open = () => {
-    ws = new WebSocket(API.replace(/^http/, "ws") + path);
+    const tok = session()?.token;
+    ws = new WebSocket(API.replace(/^http/, "ws") + path + (tok ? `?token=${encodeURIComponent(tok)}` : ""));
     ws.onmessage = (ev) => onMessage(JSON.parse(ev.data));
     ws.onclose = (ev) => {
+      if (ev.code === 4401 && PAGE.roles.length) {  // not signed in, or the wrong account
+        dropSession();
+        signIn().then(() => { showWho(); if (!stopped) open(); });
+        return;
+      }
       if (onClose && onClose(ev) === false) stopped = true;
       if (!stopped) setTimeout(open, 1500);
     };

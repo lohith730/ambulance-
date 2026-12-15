@@ -26,11 +26,11 @@ const FIRST_AID = {
 
 async function init() {
   $("#langbox").append(langPicker(render));
-  const st = await api("/api/state");
-  profiles = st.profiles;
+  await signInFor(["patient"]);
+  profiles = await api("/api/profiles");  // your own profile and relatives who list you as contact
   const sel = $("#profile");
   sel.append(h("option", { value: "" }, "No profile"), ...profiles.map((p) => h("option", { value: p.id }, `${p.name} (${p.id})`)));
-  sel.value = "P1";
+  sel.value = (profiles.find((p) => p.own) || profiles[0] || { id: "" }).id;
   const net = await api("/api/network");
   map = new CityMap($("#map"), net, { markerScale: 2, onClick: (p) => { pos = p; showPos(); } });
   if (navigator.geolocation) navigator.geolocation.getCurrentPosition(() => {}, () => {}); // ask permission early, like the real app
@@ -113,9 +113,8 @@ function renderSent(r) {
       $("#eta").append(h("p", {}, h("b", {}, t("st_" + m.trip.status)), m.trip.eta_s ? ` · ${t("eta")} ${fmtEta(m.trip.eta_s)}` : ""));
       if (aidShown === m.trip.status) return;
       aidShown = m.trip.status;
-      const e = await api(`/api/emergencies/${r.id}`).catch(() => null);
-      if (e && e.specialty) {
-        const steps = FIRST_AID[e.specialty] || FIRST_AID.default;
+      if (m.trip.specialty) {
+        const steps = FIRST_AID[m.trip.specialty] || FIRST_AID.default;
         $("#aid").innerHTML = "";
         $("#aid").append(...steps.map((x) => h("li", {}, x)));
       }

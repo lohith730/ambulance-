@@ -27,7 +27,7 @@ class _DriverScreenState extends State<DriverScreen> {
 
   @override
   void dispose() {
-    _stop();
+    _cancel(); // no setState here: the screen is going away
     super.dispose();
   }
 
@@ -44,7 +44,7 @@ class _DriverScreenState extends State<DriverScreen> {
       setState(() => problem = 'Tap the map to put your car on a road.');
       return;
     }
-    ch = s.api.live('/ws/driver/${s.settings.driverId}', (m) {
+    ch = s.api.live('/ws/driver/${s.session!.scope}', (m) {
       if (m['type'] == 'alert') _alert(m['alert_id'] as int);
     });
     sender = Timer.periodic(const Duration(seconds: 2), (_) => _send());
@@ -55,13 +55,17 @@ class _DriverScreenState extends State<DriverScreen> {
     _send();
   }
 
-  void _stop() {
+  void _cancel() {
     gpsSub?.cancel();
     sender?.cancel();
     ch?.close();
     gpsSub = null;
     sender = null;
     ch = null;
+  }
+
+  void _stop() {
+    _cancel();
     if (mounted) setState(() => running = false);
   }
 
@@ -72,7 +76,7 @@ class _DriverScreenState extends State<DriverScreen> {
     final heading = useGps ? f.heading : demoHeading;
     final speed = useGps ? f.speedKmph : demoSpeed;
     try {
-      final r = await s.api.post('/api/drivers/${s.settings.driverId}/location',
+      final r = await s.api.post('/api/drivers/${s.session!.scope}/location',
           {'lat': f.lat, 'lng': f.lng, 'heading': heading, 'speed_kmph': speed}) as Map<String, dynamic>;
       for (final a in (r['alerts'] as List? ?? const [])) {
         _alert(a['alert_id'] as int);

@@ -2,20 +2,34 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
+import logging
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from . import auth as authmod
+from .auth import AuthError, Session, phone_key
 from .dispatch import Triage
 from .system import System
 
-system = System(simulate=os.environ.get("SIMULATE", "1") == "1")
+log = logging.getLogger("smart_ambulance")
+SIMULATE = os.environ.get("SIMULATE", "1") == "1"
+system = System(simulate=SIMULATE)
+auth, _warnings = authmod.from_env(demo=SIMULATE)
+for _w in _warnings:
+    log.warning(_w)
+if SIMULATE:
+    # Simulated city only: demo staff accounts, password "demo". Never with real data.
+    auth.seed_demo(system.hospitals.values(), system.ambulances.values(),
+                   [j for j, jn in system.net.junctions.items() if jn.police_post])
+SMS_GATEWAY_KEY = os.environ.get("SMS_GATEWAY_KEY", "")
 
 
 @asynccontextmanager
@@ -32,6 +46,52 @@ app = FastAPI(title="Smart Ambulance System", lifespan=lifespan)
 # The phone apps' web build is served from another origin during development.
 app.add_middleware(CORSMiddleware, allow_origins=os.environ.get("CORS_ORIGINS", "*").split(","),
                    allow_methods=["*"], allow_headers=["*"])
+
+
+# ------------------------------------------------------------ sign-in rules
+def _token(request: Request) -> str:
+    h = request.headers.get("authorization", "")
+    if h.lower().startswith("bearer "):
+        return h[7:].strip()
+    return request.query_params.get("token", "")
+
+
+def current(request: Request) -> Session:
+    try:
+        return auth.verify(_token(request))
+    except AuthError as exc:
+        raise HTTPException(exc.status, str(exc))
+
+
+def role(*roles: str):
+    """Dependency: the caller must be signed in with one of these roles."""
+    def dep(s: Session = Depends(current)) -> Session:
+        if s.role not in roles:
+            raise HTTPException(403, "not allowed for this account")
+        return s
+    return dep
+
+
+STAFF = ("dispatcher", "hospital", "police", "crew")
+
+
+def deny():
+    raise HTTPException(403, "not allowed for this account")
+
+
+def owns_profile(s: Session, p) -> bool:
+    """A patient may use their own profile, and a family member the profile that lists them."""
+    return s.role == "patient" and s.scope in (phone_key(p.phone), phone_key(p.contact_phone))
+
+
+def emergency_view(s: Session, e) -> dict:
+    if s.role == "dispatcher":
+        return system.emergency_json(e)
+    if s.is_("hospital", e.hospital):
+        return system.emergency_json(e, for_hospital=True)
+    if s.is_("crew", e.ambulance):
+        return system.emergency_json(e, for_crew=True)
+    deny()
 
 
 def bad(exc: Exception):
@@ -117,25 +177,102 @@ class ProfileIn(BaseModel):
     consent: bool = False
 
 
+class LoginIn(BaseModel):
+    user: str
+    password: str
+
+
+class OtpIn(BaseModel):
+    phone: str
+
+
+class OtpVerifyIn(BaseModel):
+    phone: str
+    code: str
+
+
+# ---------------------------------------------------------------- sign-in
+def _signed(token: str, s: Session) -> dict:
+    return {"token": token, "role": s.role, "scope": s.scope, "name": s.name}
+
+
+@app.get("/api/auth/config")
+def auth_config():
+    """What the sign-in screens should offer. demo: the simulated city with demo accounts."""
+    return {"demo": auth.demo, "demo_password": authmod.DEMO_PASSWORD if auth.demo else None,
+            "sms_signin": auth.demo or auth.send_sms is not None}
+
+
+@app.post("/api/auth/login")
+def login(body: LoginIn):
+    try:
+        return _signed(*auth.login(body.user.strip(), body.password))
+    except AuthError as exc:
+        raise HTTPException(exc.status, str(exc))
+
+
+@app.post("/api/auth/otp")
+def otp(body: OtpIn):
+    try:
+        code = auth.request_otp(body.phone)
+    except AuthError as exc:
+        raise HTTPException(exc.status, str(exc))
+    # Demo only: no SMS gateway, so the code is shown on screen.
+    return {"sent": True, "demo_code": code} if code else {"sent": True}
+
+
+@app.post("/api/auth/otp/verify")
+def otp_verify(body: OtpVerifyIn):
+    try:
+        return _signed(*auth.verify_otp(body.phone, body.code))
+    except AuthError as exc:
+        raise HTTPException(exc.status, str(exc))
+
+
+@app.post("/api/auth/driver")
+def new_driver():
+    """An anonymous driver-app identity: a random id and its token, linked to nobody."""
+    token, s = auth.new_driver()
+    return _signed(token, s)
+
+
+@app.get("/api/auth/me")
+def me(s: Session = Depends(current)):
+    return {"role": s.role, "scope": s.scope, "name": s.name}
+
+
 # ------------------------------------------------------------------- REST
 @app.get("/api/network")
 def network():
-    return system.network_json()
+    return system.network_json()  # the road map is public
 
 
 @app.get("/api/state")
-def state():
-    return system.state_json()
+def state(s: Session = Depends(role(*STAFF))):
+    st = system.state_json()
+    if s.role == "dispatcher":
+        return st
+    keep = {k: st[k] for k in ("time", "speed", "traffic", "hospitals", "ambulances")}
+    active = [e for e in system.emergencies.values() if e.status != "closed"]
+    if s.role == "hospital":
+        keep["emergencies"] = [system.emergency_json(e, for_hospital=True) for e in active if e.hospital == s.scope]
+    elif s.role == "crew":
+        keep["emergencies"] = [system.emergency_json(e, for_crew=True) for e in active if e.ambulance == s.scope]
+    else:  # police: where ambulances are going, no patient details
+        keep["emergencies"] = [system.emergency_json(e, for_police=True) for e in active if e.active]
+    return keep
 
 
 @app.get("/api/metrics")
-def metrics():
+def metrics(_: Session = Depends(role("dispatcher"))):
     return system.metrics_json()
 
 
 @app.post("/api/profiles")
-def create_profile(p: ProfileIn):
+def create_profile(p: ProfileIn, s: Session = Depends(role("patient", "dispatcher"))):
     from .system import Profile
+    if s.role == "patient" and s.scope not in (phone_key(p.phone), phone_key(p.contact_phone)):
+        raise HTTPException(403, "the profile's phone or emergency-contact phone must be your own number")
     pid = f"P{len(system.profiles) + 1}"
     while pid in system.profiles:
         pid += "x"
@@ -146,37 +283,48 @@ def create_profile(p: ProfileIn):
 
 
 @app.get("/api/profiles")
-def list_profiles():
-    """Demo only: the real app logs the user in and knows their own profile."""
-    return [{"id": p.id, "name": p.name} for p in system.profiles.values()]
+def list_profiles(s: Session = Depends(role("patient", "dispatcher"))):
+    """A patient sees their own profile and those of relatives who list them as contact."""
+    return [{"id": p.id, "name": p.name, "own": phone_key(p.phone) == s.scope}
+            for p in system.profiles.values() if s.role == "dispatcher" or owns_profile(s, p)]
 
 
 @app.get("/api/ambulances")
-def list_ambulances():
+def list_ambulances(_: Session = Depends(role(*STAFF))):
     return [{"id": a.id, "vehicle_no": a.vehicle_no, "type": a.type, "status": a.status} for a in system.ambulances.values()]
 
 
 @app.get("/api/ambulances/{aid}/trip")
-def ambulance_trip(aid: str):
+def ambulance_trip(aid: str, s: Session = Depends(role("crew", "dispatcher"))):
     """The crew app's current trip, or null."""
     need(system.ambulances, aid, "ambulance")
+    if s.role == "crew" and s.scope != aid:
+        deny()
     e = system._trip_of(aid)
     if not e:
         return None
-    d = system.emergency_json(e)
+    d = system.emergency_json(e, for_crew=True)
     h = system.hospitals.get(e.hospital) if e.hospital else None
     d["hospital_info"] = {"name": h.name, "phone": h.phone, "pos": list(system.net.junctions[h.junction].pos)} if h else None
     return d
 
 
 @app.get("/api/profiles/{pid}")
-def get_profile(pid: str):
+def get_profile(pid: str, s: Session = Depends(role("patient", "dispatcher"))):
     p = need(system.profiles, pid, "profile")
+    if s.role == "patient" and not owns_profile(s, p):
+        deny()
     return {**p.__dict__}
 
 
 @app.post("/api/sos")
-def sos(body: SOSIn):
+def sos(body: SOSIn, s: Session = Depends(role("patient", "dispatcher"))):
+    if s.role == "patient":
+        if body.profile_id:
+            p = need(system.profiles, body.profile_id, "profile")
+            if not owns_profile(s, p):
+                deny()
+        body.phone = body.phone or s.scope
     pos = (body.lat, body.lng) if body.lat is not None and body.lng is not None else None
     try:
         e = system.sos(pos, body.profile_id, body.phone, body.language, body.source, body.booked_by)
@@ -187,7 +335,12 @@ def sos(body: SOSIn):
 
 
 @app.post("/api/sms")
-def sms_inbound(body: SmsIn):
+def sms_inbound(body: SmsIn, request: Request, x_gateway_key: str = Header("")):
+    """Called by the SMS gateway with its key, or by the dispatcher screen to test."""
+    if not (SMS_GATEWAY_KEY and hmac.compare_digest(x_gateway_key.encode(), SMS_GATEWAY_KEY.encode())):
+        s = current(request)
+        if s.role != "dispatcher":
+            deny()
     try:
         e = system.sos_from_sms(body.sender, body.body)
     except ValueError as exc:
@@ -196,12 +349,12 @@ def sms_inbound(body: SmsIn):
 
 
 @app.get("/api/emergencies/{eid}")
-def get_emergency(eid: str):
-    return system.emergency_json(need(system.emergencies, eid, "emergency"))
+def get_emergency(eid: str, s: Session = Depends(role("dispatcher", "hospital", "crew"))):
+    return emergency_view(s, need(system.emergencies, eid, "emergency"))
 
 
 @app.post("/api/emergencies/{eid}/triage")
-def triage(eid: str, body: TriageIn):
+def triage(eid: str, body: TriageIn, _: Session = Depends(role("dispatcher"))):
     need(system.emergencies, eid, "emergency")
     try:
         e = system.triage_and_dispatch(eid, Triage(**body.model_dump()))
@@ -211,14 +364,18 @@ def triage(eid: str, body: TriageIn):
 
 
 @app.post("/api/emergencies/{eid}/vitals")
-def vitals(eid: str, body: VitalsIn):
-    need(system.emergencies, eid, "emergency")
+def vitals(eid: str, body: VitalsIn, s: Session = Depends(role("crew", "dispatcher"))):
+    e = need(system.emergencies, eid, "emergency")
+    if s.role == "crew" and e.ambulance != s.scope:
+        deny()
     return system.add_vitals(eid, {k: v for k, v in body.model_dump().items() if v is not None})
 
 
 @app.post("/api/emergencies/{eid}/status/{status}")
-def status(eid: str, status: str):
-    need(system.emergencies, eid, "emergency")
+def status(eid: str, status: str, s: Session = Depends(role("crew", "dispatcher"))):
+    e = need(system.emergencies, eid, "emergency")
+    if s.role == "crew" and e.ambulance != s.scope:
+        deny()
     try:
         return system.emergency_json(system.set_status(eid, status))
     except ValueError as exc:
@@ -226,21 +383,25 @@ def status(eid: str, status: str):
 
 
 @app.post("/api/emergencies/{eid}/reroute")
-def reroute(eid: str):
+def reroute(eid: str, _: Session = Depends(role("dispatcher"))):
     e = need(system.emergencies, eid, "emergency")
     return {"changed": system.check_reroute(e)}
 
 
 @app.post("/api/hospitals/{hid}/beds")
-def beds(hid: str, body: BedsIn):
+def beds(hid: str, body: BedsIn, s: Session = Depends(role("hospital", "dispatcher"))):
     need(system.hospitals, hid, "hospital")
+    if s.role == "hospital" and s.scope != hid:
+        deny()
     h = system.set_beds(hid, body.free_beds, body.waiting_s)
     return {"id": h.id, "free_beds": h.free_beds, "beds_updated": h.beds_updated}
 
 
 @app.post("/api/hospitals/{hid}/{answer}/{eid}")
-def hospital_answer(hid: str, answer: str, eid: str):
+def hospital_answer(hid: str, answer: str, eid: str, s: Session = Depends(role("hospital", "dispatcher"))):
     need(system.hospitals, hid, "hospital")
+    if s.role == "hospital" and s.scope != hid:
+        deny()
     need(system.emergencies, eid, "emergency")
     if answer not in ("accept", "decline"):
         raise HTTPException(404)
@@ -251,25 +412,36 @@ def hospital_answer(hid: str, answer: str, eid: str):
 
 
 @app.post("/api/ambulances/{aid}/location")
-def ambulance_location(aid: str, body: LocationIn):
+def ambulance_location(aid: str, body: LocationIn, s: Session = Depends(role("crew"))):
+    """Only the signed-in crew of this ambulance can move it."""
     need(system.ambulances, aid, "ambulance")
+    if s.scope != aid:
+        deny()
     system.ambulance_location(aid, (body.lat, body.lng), body.heading)
     return {"ok": True}
 
 
 @app.post("/api/drivers/{did}/location")
-def driver_location(did: str, body: LocationIn):
+def driver_location(did: str, body: LocationIn, s: Session = Depends(role("driver"))):
+    if s.scope != did:
+        deny()
     return {"alerts": system.driver_update(did, (body.lat, body.lng), body.heading, body.speed_kmph)}
 
 
 @app.post("/api/alerts/{alert_id}/ack")
-def ack(alert_id: int):
+def ack(alert_id: int, s: Session = Depends(role("driver", "police"))):
+    rec = next((a for a in system.alerts if a.id == alert_id), None)
+    if rec is None:
+        raise HTTPException(404, "alert not found")
+    if rec.receiver != s.scope or rec.kind != s.role:
+        deny()
     system.ack_alert(alert_id)
     return {"ok": True}
 
 
 @app.post("/api/reports")
-def report(body: ReportIn):
+def report(body: ReportIn, s: Session = Depends(role("dispatcher", "police", "crew"))):
+    body.by = f"{s.role} {s.scope}".strip()
     sid = body.segment
     if not sid and body.lat is not None and body.lng is not None:
         sid = system.nearest_segment((body.lat, body.lng))
@@ -288,7 +460,9 @@ def report(body: ReportIn):
 
 
 @app.post("/api/sim/jam/{sid:path}")
-def sim_jam(sid: str, minutes: float = 15, factor: float = 0.15):
+def sim_jam(sid: str, minutes: float = 15, factor: float = 0.15, _: Session = Depends(role("dispatcher"))):
+    if not SIMULATE:
+        raise HTTPException(404)
     need(system.net.segments, sid, "segment")
     system.add_jam(sid, factor, minutes)
     return {"segment": sid, "until": system.incidents[sid][1]}
@@ -303,6 +477,15 @@ def track(code: str):
 
 
 # ------------------------------------------------------------- WebSockets
+def ws_session(ws: WebSocket, allowed) -> Session | None:
+    """Browsers cannot set headers on a WebSocket, so the token comes as ?token=."""
+    try:
+        s = auth.verify(ws.query_params.get("token", ""))
+    except AuthError:
+        return None
+    return s if allowed(s) else None
+
+
 async def pump(ws: WebSocket, channel: str, first: dict | None = None):
     await ws.accept()
     q = system.subscribe(channel)
@@ -332,26 +515,46 @@ async def ws_track(ws: WebSocket, code: str):
 
 @app.websocket("/ws/dispatch")
 async def ws_dispatch(ws: WebSocket):
+    if ws_session(ws, lambda s: s.role == "dispatcher") is None:
+        await ws.accept()  # accept first, so the app sees code 4401 and asks to sign in
+        await ws.close(code=4401)
+        return
     await pump(ws, "dispatch")
 
 
 @app.websocket("/ws/hospital/{hid}")
 async def ws_hospital(ws: WebSocket, hid: str):
+    if ws_session(ws, lambda s: s.role == "dispatcher" or s.is_("hospital", hid)) is None:
+        await ws.accept()  # accept first, so the app sees code 4401 and asks to sign in
+        await ws.close(code=4401)
+        return
     await pump(ws, f"hospital:{hid}")
 
 
 @app.websocket("/ws/police/{junction}")
 async def ws_police(ws: WebSocket, junction: str):
+    if ws_session(ws, lambda s: s.role == "dispatcher" or s.is_("police", junction)) is None:
+        await ws.accept()  # accept first, so the app sees code 4401 and asks to sign in
+        await ws.close(code=4401)
+        return
     await pump(ws, f"police:{junction}")
 
 
 @app.websocket("/ws/driver/{did}")
 async def ws_driver(ws: WebSocket, did: str):
+    if ws_session(ws, lambda s: s.is_("driver", did)) is None:
+        await ws.accept()  # accept first, so the app sees code 4401 and asks to sign in
+        await ws.close(code=4401)
+        return
     await pump(ws, f"driver:{did}")
 
 
 @app.websocket("/ws/ambulance/{aid}")
 async def ws_ambulance(ws: WebSocket, aid: str):
+    if ws_session(ws, lambda s: s.role == "dispatcher" or s.is_("crew", aid)) is None:
+        await ws.accept()  # accept first, so the app sees code 4401 and asks to sign in
+        await ws.close(code=4401)
+        return
     await pump(ws, f"ambulance:{aid}")
 
 

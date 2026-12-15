@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -7,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:smart_ambulance/src/app.dart';
 import 'package:smart_ambulance/src/api.dart';
+import 'package:smart_ambulance/src/auth.dart';
 import 'package:smart_ambulance/src/city_map.dart';
 import 'package:smart_ambulance/src/i18n.dart';
 import 'package:smart_ambulance/src/patient/first_aid.dart';
@@ -20,19 +22,42 @@ final network = {
   ],
 };
 
-/// A fake central server that records what the app sends.
+/// A fake central server that records what the app sends. Only [token] is accepted as signed in.
 class FakeServer {
   final requests = <http.Request>[];
+  String token = 'tok-patient';
   MockClient get client => MockClient((r) async {
         requests.add(r);
         Object? body;
+        final signedIn = r.headers['Authorization'] == 'Bearer $token';
         switch (r.url.path) {
           case '/api/network':
             body = network;
+          case '/api/auth/config':
+            body = {'demo': true, 'demo_password': 'demo', 'sms_signin': true};
+          case '/api/auth/otp':
+            body = {'sent': true, 'demo_code': '123456'};
+          case '/api/auth/otp/verify':
+            final b = jsonDecode(r.body) as Map<String, dynamic>;
+            if (b['code'] != '123456') return http.Response('{"detail":"wrong code"}', 401);
+            body = {'token': token, 'role': 'patient', 'scope': '9848000001', 'name': '9848000001'};
+          case '/api/auth/login':
+            final b = jsonDecode(r.body) as Map<String, dynamic>;
+            body = b['user'] == 'hospital-H1'
+                ? {'token': 'tok-h', 'role': 'hospital', 'scope': 'H1', 'name': 'H1'}
+                : {'token': token, 'role': 'crew', 'scope': 'A2', 'name': 'Crew TS09'};
+          case '/api/auth/driver':
+            body = {'token': token, 'role': 'driver', 'scope': 'Dabc123', 'name': ''};
           case '/api/profiles':
-            body = [{'id': 'P1', 'name': 'Ravi Kumar'}];
+            if (!signedIn) return http.Response('{"detail":"not signed in"}', 401);
+            body = [{'id': 'P1', 'name': 'Ravi Kumar', 'own': true}];
           case '/api/sos':
+            if (!signedIn) return http.Response('{"detail":"not signed in"}', 401);
             body = {'id': 'E1', 'code': 'abc', 'call': '108', 'sms_fallback': 'SOS P1 17.43,78.44'};
+          case '/api/ambulances':
+            body = [{'id': 'A2', 'vehicle_no': 'TS09 EM 1082', 'type': 'ALS', 'status': 'free'}];
+          case '/api/ambulances/A2/trip':
+            body = null;
           default:
             return http.Response('{"detail":"not found"}', 404);
         }
@@ -41,15 +66,21 @@ class FakeServer {
   List<http.Request> to(String path) => requests.where((r) => r.url.path == path).toList();
 }
 
-Future<FakeServer> pumpPatient(WidgetTester tester) async {
+Future<FakeServer> pumpApp(WidgetTester tester, Role role, {Map<String, Session> sessions = const {}}) async {
   SharedPreferences.setMockInitialValues({});
+  FlutterSecureStorage.setMockInitialValues(
+      {if (sessions.isNotEmpty) 'sessions': jsonEncode({for (final e in sessions.entries) e.key: e.value.toJson()})});
   final server = FakeServer();
   Api.clientFactory = () => server.client;
   final settings = await Settings.load();
-  await tester.pumpWidget(SmartAmbulanceApp(settings: settings, role: Role.patient));
+  await tester.pumpWidget(SmartAmbulanceApp(settings: settings, role: role));
   await tester.pumpAndSettle();
   return server;
 }
+
+const patientSession = Session(role: 'patient', scope: '9848000001', name: '9848000001', token: 'tok-patient');
+
+Future<FakeServer> pumpPatient(WidgetTester tester) => pumpApp(tester, Role.patient, sessions: {'patient': patientSession});
 
 void main() {
   tearDown(() => Api.clientFactory = null);
@@ -123,5 +154,60 @@ void main() {
     await tester.pump();
     expect(find.text('Tap the map to set where you are, or use GPS.'), findsWidgets);
     expect(server.to('/api/sos'), isEmpty);
+  });
+
+  testWidgets('a patient signs in with phone and SMS code, then the token goes with each request', (tester) async {
+    final server = await pumpApp(tester, Role.patient);
+    expect(find.byKey(const Key('sos')), findsNothing);
+    expect(find.text('Call 108'), findsOneWidget); // an emergency never waits for sign-in
+    await tester.enterText(find.byKey(const Key('phone')), '98480 00001');
+    await tester.tap(find.byKey(const Key('sendCode')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Your code is 123456'), findsOneWidget);
+    await tester.enterText(find.byKey(const Key('code')), '000000');
+    await tester.tap(find.byKey(const Key('verify')));
+    await tester.pumpAndSettle();
+    expect(find.text('wrong code'), findsOneWidget);
+    await tester.enterText(find.byKey(const Key('code')), '123456');
+    await tester.tap(find.byKey(const Key('verify')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('sos')), findsOneWidget);
+    expect(server.to('/api/profiles').last.headers['Authorization'], 'Bearer tok-patient');
+    final saved = await const FlutterSecureStorage().read(key: 'sessions');
+    expect(saved, contains('tok-patient')); // kept in the secure store, not in app settings
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getKeys().map(prefs.get).join(), isNot(contains('tok-patient')));
+  });
+
+  testWidgets('an expired sign-in returns to the sign-in screen', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final server = await pumpApp(tester, Role.patient,
+        sessions: {'patient': const Session(role: 'patient', scope: '1', name: '1', token: 'old')});
+    expect(server.to('/api/profiles').single.headers['Authorization'], 'Bearer old');
+    expect(find.byKey(const Key('phone')), findsOneWidget);
+    expect(find.byKey(const Key('sos')), findsNothing);
+  });
+
+  testWidgets('the crew app accepts only crew accounts and uses the account\'s ambulance', (tester) async {
+    final server = await pumpApp(tester, Role.crew);
+    await tester.enterText(find.byKey(const Key('user')), 'hospital-H1');
+    await tester.enterText(find.byKey(const Key('password')), 'demo');
+    await tester.tap(find.byKey(const Key('login')));
+    await tester.pumpAndSettle();
+    expect(find.text('This app is for ambulance crew accounts.'), findsOneWidget);
+    await tester.enterText(find.byKey(const Key('user')), 'crew-A2');
+    await tester.tap(find.byKey(const Key('login')));
+    await tester.pumpAndSettle();
+    expect(find.text('Ambulance: TS09 EM 1082 (ALS)'), findsOneWidget);
+    expect(server.to('/api/ambulances/A2/trip'), isNotEmpty);
+    await tester.pumpWidget(const SizedBox()); // stop polling and the socket
+  });
+
+  testWidgets('the driver app gets an anonymous id without asking anything', (tester) async {
+    final server = await pumpApp(tester, Role.driver);
+    expect(server.to('/api/auth/driver'), hasLength(1));
+    expect(find.byKey(const Key('phone')), findsNothing);
+    expect(find.byKey(const Key('user')), findsNothing);
+    await tester.pumpWidget(const SizedBox());
   });
 }

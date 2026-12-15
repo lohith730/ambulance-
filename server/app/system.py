@@ -791,13 +791,20 @@ class System:
         if e.hospital:
             self.publish(f"hospital:{e.hospital}", {"type": "update", "emergency": self.emergency_json(e, for_hospital=True)})
         if e.ambulance:
-            self.publish(f"ambulance:{e.ambulance}", {"type": "update", "emergency": self.emergency_json(e)})
+            self.publish(f"ambulance:{e.ambulance}", {"type": "update", "emergency": self.emergency_json(e, for_crew=True)})
 
     def _amb_json(self, a: Ambulance) -> dict:
         return {"id": a.id, "vehicle_no": a.vehicle_no, "type": a.type, "pos": list(a.pos), "status": a.status,
                 "heading": a.heading, "crew_phone": a.crew_phone, "last_update": a.last_update}
 
-    def emergency_json(self, e: Emergency, for_hospital: bool = False, for_police: bool = False) -> dict:
+    def emergency_json(self, e: Emergency, for_hospital: bool = False, for_police: bool = False,
+                       for_crew: bool = False) -> dict:
+        """for_police: no medical detail. for_hospital: medical detail, no caller details.
+        for_crew: as for the hospital, plus the caller's phone so the crew can call."""
+        if for_crew:
+            d = self.emergency_json(e, for_hospital=True)
+            d.update({"caller_phone": e.caller_phone, "source": e.source, "booked_by": e.booked_by})
+            return d
         d = {
             "id": e.id, "status": e.status, "priority": e.priority, "needs": e.needs, "specialty": e.specialty,
             "pos": list(e.pos), "ambulance": self._amb_json(self.ambulances[e.ambulance]) if e.ambulance else None,
@@ -828,6 +835,7 @@ class System:
         h = self.hospitals.get(e.hospital) if e.hospital else None
         return {
             "status": e.status, "eta_s": round(e.eta_s), "language": e.language,
+            "specialty": e.specialty,  # picks the first-aid steps; no other medical detail here
             "patient_pos": list(e.pos),
             "ambulance": {"vehicle_no": amb.vehicle_no, "pos": list(amb.pos), "heading": amb.heading,
                           "crew_phone": amb.crew_phone, "last_update": amb.last_update} if amb else None,

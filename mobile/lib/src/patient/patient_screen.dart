@@ -35,7 +35,11 @@ class _PatientScreenState extends State<PatientScreen> {
     try {
       final list = (await s.api.get('/api/profiles') as List).cast<Map<String, dynamic>>();
       setState(() => profiles = list);
-      s.settings.profileId ??= list.isNotEmpty ? list.first['id'] as String : null;
+      // Only profiles this phone number may use come back; pick its own one first.
+      if (!list.any((p) => p['id'] == s.settings.profileId)) {
+        final own = list.where((p) => p['own'] == true).firstOrNull ?? list.firstOrNull;
+        s.settings.profileId = own?['id'] as String?;
+      }
     } catch (_) {}
   }
 
@@ -221,7 +225,6 @@ class _TripViewState extends State<TripView> {
   bool ended = false, connected = false;
   DateTime lastMessage = DateTime.now();
   String? specialty;
-  String? _aidFor;
   Timer? _tick;
 
   @override
@@ -237,22 +240,16 @@ class _TripViewState extends State<TripView> {
     if (!mounted) return;
     lastMessage = DateTime.now();
     if (m['type'] == 'update') {
-      setState(() => trip = m['trip'] as Map<String, dynamic>);
-      _loadSpecialty();
+      final t = m['trip'] as Map<String, dynamic>;
+      // The tracking update says which first-aid steps fit; no other medical detail comes here.
+      setState(() {
+        trip = t;
+        specialty = t['specialty'] as String? ?? specialty;
+      });
     } else if (m['type'] == 'ended') {
       ch?.close();
       setState(() => ended = true);
     }
-  }
-
-  Future<void> _loadSpecialty() async {
-    final status = trip?['status'] as String?;
-    if (status == null || status == _aidFor) return;
-    _aidFor = status;
-    try {
-      final e = await AppScope.of(context).api.get('/api/emergencies/${widget.id}') as Map<String, dynamic>;
-      if (mounted) setState(() => specialty = e['specialty'] as String?);
-    } catch (_) {}
   }
 
   @override

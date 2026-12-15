@@ -28,6 +28,7 @@ const mode = () => document.querySelector("input[name=mode]:checked").value;
 const PRI = (p) => p ? h("span", { class: `pill ${p}` }, p) : h("span", { class: "pill" }, "not triaged");
 
 async function init() {
+  await signInFor(["dispatcher"]);
   const net = await api("/api/network");
   map = new CityMap($("#map"), net, { onClick: onMapClick, onSegment: onSegment });
   $("#legend").append(legend());

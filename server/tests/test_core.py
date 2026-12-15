@@ -7,6 +7,7 @@ from app.network import ORIGIN, build_pilot_network
 from app.routing import Router, divergence_distance_m, should_reroute
 from app.system import ManualClock, System
 from app.traffic import TrafficModel, predict_speed, travel_time_s
+from tests.helpers import staff
 
 T0 = 1_765_000_000.0  # fixed start time for repeatable tests
 
@@ -239,10 +240,11 @@ def test_tracking_link_stops_after_trip():
     from fastapi.testclient import TestClient
     from app import main
     with TestClient(main.app) as c:
-        r = c.post("/api/sos", json={"lat": 17.425, "lng": 78.445, "profile_id": "P1"}).json()
-        assert c.get(f"/api/track/{r['code']}").status_code == 200
-        c.post(f"/api/emergencies/{r['id']}/triage", json={"answered": False})
-        c.post(f"/api/emergencies/{r['id']}/status/closed")
+        d = staff(c, "dispatcher")
+        r = c.post("/api/sos", json={"lat": 17.425, "lng": 78.445, "profile_id": "P1"}, headers=d).json()
+        assert c.get(f"/api/track/{r['code']}").status_code == 200  # the code is the key: no sign-in
+        c.post(f"/api/emergencies/{r['id']}/triage", json={"answered": False}, headers=d)
+        c.post(f"/api/emergencies/{r['id']}/status/closed", headers=d)
         assert c.get(f"/api/track/{r['code']}").status_code == 404
 
 
@@ -289,7 +291,8 @@ def test_crew_trip_endpoint_and_cors():
     from fastapi.testclient import TestClient
     from app import main
     with TestClient(main.app) as c:
-        aid = c.get("/api/ambulances").json()[0]["id"]
+        d = staff(c, "dispatcher")
+        aid = c.get("/api/ambulances", headers=d).json()[0]["id"]
         r = c.options(f"/api/ambulances/{aid}/trip", headers={"Origin": "http://localhost:5000", "Access-Control-Request-Method": "GET"})
         assert r.headers.get("access-control-allow-origin") in ("*", "http://localhost:5000")
-        assert [p["id"] for p in c.get("/api/profiles").json()][:2] == ["P1", "P2"]
+        assert [p["id"] for p in c.get("/api/profiles", headers=d).json()][:2] == ["P1", "P2"]

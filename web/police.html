@@ -23,10 +23,12 @@
 let map, net, sock, seg = null;
 const received = [];
 async function init() {
+  const me = await signInFor(["police", "dispatcher"]);
   net = await api("/api/network");
   const sel = $("#junction");
   sel.append(...net.junctions.filter((j) => j.police).map((j) => h("option", { value: j.id }, j.name)));
   sel.value = localStorage.getItem("junction") || sel.options[0].value;
+  if (me.role === "police") { sel.value = me.scope; sel.disabled = true; }
   sel.onchange = () => { localStorage.setItem("junction", sel.value); connect(); };
   map = new CityMap($("#map"), net, { onSegment: (sid) => { seg = sid; $("#seg").textContent = `Road ${sid}`; } });
   $("#legend").append(legend());

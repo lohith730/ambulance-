@@ -21,9 +21,15 @@ SIM_SPEED=4 uvicorn app.main:app --port 8000
 Open <http://localhost:8000>. `SIM_SPEED` is how many times faster than real time the simulation
 runs (default 4). `SIMULATE=0` turns the simulation off, so only real app data moves things.
 
+Every screen asks you to sign in (see [Sign-in](#sign-in-and-who-sees-what)). In the simulated
+city there are demo accounts with the password `demo`: `dispatcher`, `hospital-H1`…`H3`,
+`crew-A1`…`A4` and `police-<junction id>`. Patients sign in with a demo phone number, for example
+`98480 00001`; no SMS is sent, and the code is shown on screen.
+
 ### Demo in 2 minutes
 
-1. Open **Dispatcher** in one tab and **Patient app** in another.
+1. Open **Dispatcher** in one tab (sign in as `dispatcher` / `demo`) and **Patient app** in another
+   (phone `98480 00001`, then the code shown).
 2. In the patient app, tap the map to set your location and press **SOS**. You can cancel within 5 seconds.
 3. On the dispatcher screen, click the new emergency, answer the call-back questions and press
    **Dispatch**. If nobody answers, press **No answer**; this also happens on its own after 90 s.
@@ -36,6 +42,46 @@ runs (default 4). `SIMULATE=0` turns the simulation off, so only real app data m
 
 The Flutter patient, ambulance crew and driver apps are in [`mobile/`](mobile/README.md). They use
 the same server API as the browser screens.
+
+## Sign-in and who sees what
+
+| Who | Signs in with | Sees and can do |
+| --- | --- | --- |
+| Patient or family | Phone number and a one-time SMS code | Their own profile and relatives' profiles that list them as emergency contact; SOS with those; their tracking link |
+| Dispatcher | User name and password | Everything: all emergencies, triage, road reports, metrics |
+| Hospital staff | User name and password | Their own hospital: beds, accept/decline, incoming patients' medical details and vitals. Not the caller's phone or address |
+| Ambulance crew | User name and password, tied to one ambulance | That ambulance's trip, the patient's details and phone, sending its GPS, vitals, trip status, road reports |
+| Traffic police | User name and password, tied to one junction | Alerts for their junction, where ambulances are going, road reports. No patient details |
+| Driver app | Nothing to type: an anonymous id | Sends position and speed; gets only alerts meant for it |
+| Family with a link | Nothing: the random link code | That one trip until it ends |
+
+Only the signed-in crew of an ambulance can send its position, so nobody else can move an
+ambulance on the map or trigger alerts with it. Each rule has a test in `tests/test_auth.py`.
+
+How it works:
+- **Tokens:** signed with HMAC-SHA512 and good for 12 hours (staff) or 30 days (patients).
+- **Passwords:** stored as PBKDF2-SHA512 hashes.
+- **Limits:** 5 wrong passwords lock that user name for 5 minutes. SMS codes are limited to
+  3 per number per 10 minutes and 5 tries each, and expire after 5 minutes.
+- **Tokens on phones:** the apps keep them in Android Keystore / iOS Keychain.
+
+For real use (`SIMULATE=0`):
+
+```bash
+export AUTH_SECRET=$(python3 -c "import secrets; print(secrets.token_hex(32))")
+python -m app.auth add dispatcher1 --role dispatcher
+python -m app.auth add ts09em1081 --role crew --scope A1
+python -m app.auth add care-er --role hospital --scope H1
+python -m app.auth add sr-nagar --role police --scope J2_2
+```
+
+- `AUTH_SECRET` is required. Without it, the server refuses to start with `SIMULATE=0`.
+- Accounts are kept in `server/data/accounts.json`, or the file named by `ACCOUNTS_FILE`. That file
+  is ignored by git.
+- There are no demo accounts and no on-screen codes.
+- Patient sign-in needs an SMS provider: set `auth.send_sms` in `app/main.py` to a function that
+  sends the text. Until then, phone sign-in answers "not set up", and the app still offers Call 108.
+- The SMS gateway that forwards SOS texts must send the `X-Gateway-Key` header matching `SMS_GATEWAY_KEY`.
 
 ## Use a real map (OpenStreetMap)
 
@@ -100,6 +146,7 @@ The key needs the Routes API enabled. Restrict it to that API and keep it out of
 | Ambulance time factor learned from recorded trips; prediction error vs current speed alone | `app/system.py: _segment_done`, `GET /api/metrics` |
 | Road segments of 100–500 m from a real map; map service live traffic first | `app/osm.py`, `app/city.py`, `app/live_traffic.py` |
 | Tables from "Data stored" | `server/db/schema.sql` |
+| Privacy: hospitals see medical details but not caller details, police see no patient data, drivers are anonymous and never see ambulances; only verified crew move an ambulance | `app/auth.py`, `app/main.py`, `tests/test_auth.py` |
 
 The thresholds (500 m, 25 m, 45°, 90 s, 60 s, 10 %, 200 m, 2 min) are constants at the top of
 `alerts.py`, `routing.py` and `traffic.py`, ready to tune during testing.
@@ -119,7 +166,8 @@ alert test (only the car ahead is alerted), hospital ranking and complete simula
 - **Map tiles.** The map screens draw the roads themselves; there is no background map image.
 - **Mappls.** Only the Google Routes traffic feed is written; a Mappls feed would plug in the same way.
 - **MQTT, Redis, Firebase push and PostgreSQL.** In-memory state and WebSockets stand in for them.
-- **Login, HTTPS and ambulance verification.** These are needed before any real use.
+- **HTTPS and an SMS provider.** Run the server behind an HTTPS proxy (tokens must not travel in
+  plain text), and connect an SMS provider for patient sign-in codes.
 - **First-aid text.** The steps shown are placeholders and must be written and approved by doctors.
 
 This system works alongside the 108 service and does not replace it. It does not diagnose

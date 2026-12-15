@@ -29,10 +29,12 @@
 <script>
 let map, sock, current = null;
 async function init() {
+  const me = await signInFor(["crew"]);
   const st = await api("/api/state");
   const sel = $("#amb");
   sel.append(...st.ambulances.map((a) => h("option", { value: a.id }, `${a.vehicle_no} (${a.type})`)));
-  sel.value = localStorage.getItem("amb") || "A1";
+  sel.value = me.scope;  // the crew account belongs to one ambulance
+  sel.disabled = true;
   sel.onchange = () => { localStorage.setItem("amb", sel.value); connect(); };
   map = new CityMap($("#map"), await api("/api/network"));
   $("#legend").append(legend());

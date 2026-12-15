@@ -2,21 +2,63 @@ import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'api.dart';
+import 'auth.dart';
 import 'city_map.dart';
 import 'crew/crew_screen.dart';
 import 'driver/driver_screen.dart';
 import 'i18n.dart';
 import 'patient/patient_screen.dart';
 import 'settings.dart';
+import 'sign_in.dart';
 import 'voice.dart';
 
 enum Role { patient, crew, driver }
 
 /// Shared by every screen: settings, server connection, voice and the road map.
 class AppState extends ChangeNotifier {
-  AppState(this.settings) : api = Api(settings.server);
+  AppState(this.settings, {SessionStore? store}) : store = store ?? SessionStore() {
+    api = _makeApi();
+  }
   final Settings settings;
-  Api api;
+  final SessionStore store;
+  late Api api;
+
+  /// Sign-ins by role (patient, crew, driver), loaded from the secure store at start.
+  Map<String, Session> sessions = {};
+  bool sessionsLoaded = false;
+
+  /// The role the open screen is for; its token goes with every request.
+  Role? activeRole;
+
+  Session? get session => activeRole == null ? null : sessions[activeRole!.name];
+
+  Api _makeApi() => Api(settings.server, token: () => session?.token, onUnauthorized: () {
+        final r = activeRole;
+        if (r != null && sessions.remove(r.name) != null) {
+          store.save(sessions);
+          notifyListeners();
+        }
+      });
+
+  Future<void> loadSessions() async {
+    sessions = await store.load();
+    sessionsLoaded = true;
+    notifyListeners();
+  }
+
+  void signedIn(Session s) {
+    sessions[s.role] = s;
+    store.save(sessions);
+    notifyListeners();
+  }
+
+  void signOut() {
+    final r = activeRole;
+    if (r == null) return;
+    sessions.remove(r.name);
+    store.save(sessions);
+    notifyListeners();
+  }
   final Voice voice = Voice();
   RoadNet? net;
   String? netError;
@@ -31,7 +73,9 @@ class AppState extends ChangeNotifier {
 
   void setServer(String url) {
     settings.server = url;
-    api = Api(settings.server);
+    sessions.clear(); // sign-ins belong to the old server
+    store.save(sessions);
+    api = _makeApi();
     net = null;
     loadNetwork();
     notifyListeners();
@@ -64,8 +108,11 @@ Future<void> openUri(BuildContext context, String uri) async {
 }
 
 class SmartAmbulanceApp extends StatefulWidget {
-  const SmartAmbulanceApp({super.key, required this.settings, this.role});
+  const SmartAmbulanceApp({super.key, required this.settings, this.role, this.store});
   final Settings settings;
+
+  /// Where sign-ins are kept; tests pass an in-memory one.
+  final SessionStore? store;
 
   /// Fixed role for the separate patient / crew / driver builds; null shows a picker.
   final Role? role;
@@ -75,7 +122,9 @@ class SmartAmbulanceApp extends StatefulWidget {
 }
 
 class _SmartAmbulanceAppState extends State<SmartAmbulanceApp> {
-  late final AppState state = AppState(widget.settings)..loadNetwork();
+  late final AppState state = AppState(widget.settings, store: widget.store)
+    ..loadNetwork()
+    ..loadSessions();
 
   @override
   Widget build(BuildContext context) {
@@ -122,7 +171,21 @@ class _HomeState extends State<_Home> {
         setState(() => role = x);
       });
     }
+    s.activeRole = r;
     final title = {Role.patient: 'SOS', Role.crew: 'Ambulance crew', Role.driver: 'Driver'}[r]!;
+    final Widget body;
+    if (!s.sessionsLoaded) {
+      body = const Center(child: CircularProgressIndicator());
+    } else if (s.session == null) {
+      body = SignInScreen(key: ValueKey('signin-${r.name}'), role: r);
+    } else {
+      body = switch (r) {
+        // Keyed by account, so a different sign-in starts the screen afresh.
+        Role.patient => PatientScreen(key: ValueKey('p-${s.session!.scope}')),
+        Role.crew => CrewScreen(key: ValueKey('c-${s.session!.scope}')),
+        Role.driver => DriverScreen(key: ValueKey('d-${s.session!.scope}')),
+      };
+    }
     return Scaffold(
       appBar: AppBar(
         title: Text(title),
@@ -135,13 +198,7 @@ class _HomeState extends State<_Home> {
           ),
         ],
       ),
-      body: SafeArea(
-        child: switch (r) {
-          Role.patient => const PatientScreen(),
-          Role.crew => const CrewScreen(),
-          Role.driver => const DriverScreen(),
-        },
-      ),
+      body: SafeArea(child: body),
     );
   }
 }
@@ -221,6 +278,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
         ),
         if (s.netError != null) Padding(padding: const EdgeInsets.only(top: 8), child: Text(s.netError!, style: const TextStyle(color: Colors.red))),
+        if (s.session != null && s.session!.role != 'driver') ...[
+          const SizedBox(height: 24),
+          Text('${s.t('signedInAs')} ${s.session!.name}'),
+          const SizedBox(height: 8),
+          OutlinedButton(
+            onPressed: () {
+              s.signOut();
+              Navigator.of(context).pop();
+            },
+            child: Text(s.t('signOut')),
+          ),
+        ],
         if (widget.onChangeRole != null) ...[
           const SizedBox(height: 24),
           OutlinedButton(

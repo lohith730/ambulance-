@@ -52,8 +52,9 @@ flutter analyze && flutter test
 
 - Plain HTTP is allowed only for the pilot (`usesCleartextTraffic` on Android, local networking on
   iOS). Use HTTPS and remove those settings for real use.
-- There is no login yet. The profile and ambulance pickers are for the demo; real apps sign the
-  user or crew in, and only verified ambulances may send positions.
+- Sign-in is built in: patients use their phone and an SMS code, the crew a user name and password
+  tied to one ambulance, and drivers get an anonymous id. Tokens are kept in the phone's secure
+  store. In the simulated demo the SMS code is shown on screen.
 - Background location for the crew and driver apps (screen off) needs a foreground service and
   `ACCESS_BACKGROUND_LOCATION`, plus Play Store review. This version shares location while the app is open.
 - The first-aid text is a placeholder and must be written and approved by doctors.

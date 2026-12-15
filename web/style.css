@@ -61,3 +61,10 @@ th { color: var(--muted); font-weight: 600; }
 .hero a.card { text-decoration: none; color: inherit; display: block; }
 .hero a.card:hover { border-color: var(--blue); }
 .banner { background: #fff9db; border: 1px solid #ffe066; padding: 8px 12px; border-radius: 8px; font-size: 13px; margin-bottom: 12px; }
+
+.signin-veil { position: fixed; inset: 0; background: rgba(20, 24, 28, .55); display: flex; align-items: center; justify-content: center; z-index: 1000; }
+.signin { width: min(380px, 92vw); display: flex; flex-direction: column; gap: 10px; }
+.signin label { display: flex; flex-direction: column; gap: 4px; }
+.signin-err { color: #c92a2a; min-height: 1em; margin: 0; }
+nav.top .who { margin-left: auto; color: #ced4da; font-size: 14px; }
+nav.top .who a { padding: 0; }

@@ -19,10 +19,9 @@
   <section class="mapbox"><div id="map"></div></section>
 </main>
 <script>
-const did = localStorage.getItem("driverId") || ("D" + Math.random().toString(36).slice(2, 8));
-localStorage.setItem("driverId", did);
-let map, pos = null, heading = 0;
+let did, map, pos = null, heading = 0;
 async function init() {
+  did = (await signInFor(["driver"])).scope;  // anonymous id from the server
   $("#langbox").append(langPicker());
   map = new CityMap($("#map"), await api("/api/network"), { onClick: (p) => { pos = p; send(); } });
   $("#heading").onchange = send;
