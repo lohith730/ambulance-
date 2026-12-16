@@ -23,7 +23,7 @@ def db(request, tmp_path):
         pytest.skip("set TEST_DATABASE_URL to also test PostgreSQL")
     import psycopg
     with psycopg.connect(PG, autocommit=True) as c:
-        for t in ("profiles", "emergencies", "alerts", "reports", "hospitals", "ambulances", "usual_speeds", "meta", "accounts"):
+        for t in ("profiles", "emergencies", "alerts", "reports", "hospitals", "ambulances", "usual_speeds", "meta", "accounts", "areas"):
             c.execute(f"DROP TABLE IF EXISTS {t}")
     return PG
 
@@ -238,3 +238,14 @@ def test_staff_accounts_survive_restart(db):
     assert b.accounts["asha.r"]["scope"] == "A1"
     token, s = b.login("asha.r", "long-enough-pw")
     assert s.role == "crew" and s.name == "Asha R"
+
+
+def test_loaded_areas_are_kept(db):
+    from app import areas
+    db = Store(db)
+    blob = areas.pack({"center": [28.6, 77.2], "bbox": [1, 2, 3, 4], "osm": {"elements": []}})
+    db.save_area("R1", "Testpur", blob, 1.0)
+    db.save_area("R2", "Other", blob, 2.0)
+    db.delete_area("R2")
+    (row,) = db.areas()
+    assert row[:2] == ("R1", "Testpur") and areas.unpack(row[2])["center"] == [28.6, 77.2]

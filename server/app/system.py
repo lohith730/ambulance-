@@ -10,13 +10,15 @@ import os
 import random
 import re
 import secrets
+import threading
 import time
 from dataclasses import dataclass, field
 
-from . import alerts, live_traffic
+from . import alerts, areas as areamod, live_traffic
+from .areas import Area, MapBusy
 from .dispatch import Ambulance, Hospital, Triage, assess, rank_hospitals, suitable
-from .geo import LatLng, distance_m
-from .city import grid_city, load_city
+from .geo import LatLng, distance_m, offset
+from .city import CityLayout, grid_city, load_city, mark_police_posts
 from .network import RoadNetwork
 from .routing import (MIN_TURN_NOTICE_M, Route, Router, divergence_distance_m, should_reroute)
 from .traffic import TrafficModel, rush_factor, slot_key, travel_time_s
@@ -34,6 +36,7 @@ class OutsideArea(ValueError):
     """The place has no road data on this server, so no ambulance can be routed there."""
 
 
+ESTIMATE_EVERY_S = 2.0
 SERVICE_RADIUS_M = float(os.environ.get("SERVICE_RADIUS_M", "1500"))
 
 class Clock:
@@ -175,8 +178,19 @@ class System:
         self.live = live_traffic.from_env(self.net, self.traffic)
         self.store = store
         self._last_save = -1e9
+        self._last_est = -1e9
+        # Areas loaded on demand anywhere in India (see areas.py).
+        self.areas: dict[str, Area] = {}
+        self.auto_areas = os.environ.get("AUTO_AREAS", "1" if simulate else "0") == "1"
+        self.fetch_area = areamod.fetch          # tests put a fake map service here
+        self.on_new_places = None               # called with (hospitals, ambulances, police junctions)
+        self._area_lock = threading.Lock()      # one download at a time
+        self._area_times: list[float] = []
+        self._area_n = 0
+        self._area_js: tuple[int, dict[str, list[str]]] = (-1, {})
         self._seed_demo()
         if store is not None:
+            self._restore_areas()
             self._restore()
 
     # ------------------------------------------------------------------ setup
@@ -214,13 +228,27 @@ class System:
                 self.cars[f"PK{i}"] = Car(f"PK{i}", poly.point_at(poly.length / 2), self.net.segments[sid].bearing,
                                           0.0, True, route=[sid], parked=True)
 
+    def area_junctions(self, aid: str) -> list[str]:
+        v = self.net.version
+        if self._area_js[0] != v:
+            by: dict[str, list[str]] = {}
+            for j in self.net.junctions:
+                by.setdefault(self.net.area(j), []).append(j)
+            self._area_js = (v, by)
+        return self._area_js[1].get(aid, [])
+
     def _random_route(self, start: str) -> list[str]:
-        dst = self.rng.choice([k for k in self.net.junctions if k != start])
+        js = self.area_junctions(self.net.area(start))
+        if len(js) < 2:
+            return []
+        dst = start
+        while dst == start:
+            dst = self.rng.choice(js)
         r = self.router.fastest(start, dst, self.now())
         return r.segments if r else []
 
-    def _spawn_car(self, cid: str) -> None:
-        start = self.rng.choice(list(self.net.junctions))
+    def _spawn_car(self, cid: str, area: str = "") -> None:
+        start = self.rng.choice(self.area_junctions(area))
         self.cars[cid] = Car(cid, self.net.junctions[start].pos, factor=self.rng.uniform(0.85, 1.1),
                              route=self._random_route(start))
 
@@ -375,6 +403,7 @@ class System:
             if not (profile and profile.home):
                 raise ValueError("location needed: no GPS and no saved address")
             pos = profile.home
+        self.ensure_area(pos)
         self.check_in_area(pos)
         self._eid += 1
         e = Emergency(f"E{self._eid}", pos, self.now(), profile, phone or (profile.phone if profile else ""),
@@ -394,8 +423,142 @@ class System:
         j = self.net.nearest_junction(pos)
         far = distance_m(self.net.junctions[j].pos, pos)
         if far > SERVICE_RADIUS_M:
+            if self.auto_areas and self.areas_near(pos):
+                raise OutsideArea("no roads are mapped near this place in OpenStreetMap, so no ambulance "
+                                  "can be routed there. Call 108.")
             raise OutsideArea(f"this place is {far / 1000:.0f} km outside the test area, {self.net.name}. "
                               "This test version cannot send an ambulance there. Call 108.")
+
+    # ------------------------------------------------------- areas anywhere in India
+    def areas_near(self, pos: LatLng) -> list[Area]:
+        return [a for a in self.areas.values()
+                if a.bbox[0] <= pos[0] <= a.bbox[2] and a.bbox[1] <= pos[1] <= a.bbox[3]]
+
+    def area_at(self, pos: LatLng) -> str:
+        """The area whose roads serve this place ("" is the first map)."""
+        return self.net.area(self.net.nearest_junction(pos))
+
+    def ensure_area(self, pos: LatLng) -> Area | None:
+        """Make sure there are roads, hospitals and ambulances around pos, downloading them if needed.
+        Returns the area (None for the first map). Raises OutsideArea or MapBusy."""
+        if areamod.far_from(pos, self.net) <= SERVICE_RADIUS_M or (self.auto_areas and self.areas_near(pos)):
+            a = self.areas.get(self.area_at(pos))
+            if a:
+                a.last_used = self.now()
+            return a
+        if not self.auto_areas:
+            return None  # check_in_area explains
+        if not areamod.in_india(pos):
+            raise OutsideArea("this place is outside India. This test version covers India only.")
+        with self._area_lock:
+            if areamod.far_from(pos, self.net) <= SERVICE_RADIUS_M or self.areas_near(pos):
+                return self.areas.get(self.area_at(pos))  # loaded while this request waited
+            t = time.time()
+            self._area_times = [x for x in self._area_times if t - x < 3600]
+            if len(self._area_times) >= areamod.AREAS_PER_HOUR:
+                raise MapBusy("too many new places were loaded in the last hour")
+            self._area_times.append(t)
+            bbox = areamod.box_around(pos)
+            data = areamod.slim(self.fetch_area(bbox))
+            self._area_n += 1
+            aid = f"R{self._area_n}"
+            area = self._add_area(aid, data, pos, bbox, self.now())
+            if self.store is not None:
+                self.store.save_area(aid, area.name, areamod.pack({"center": list(pos), "bbox": list(bbox), "osm": data}), area.created)
+                self.save_fleet()
+            self._evict_areas(keep=aid)
+            return area
+
+    def _add_area(self, aid: str, data: dict, center: LatLng, bbox, created: float) -> Area:
+        name = areamod.place_name(data, center)
+        sub = areamod.build(data, name)
+        if len(sub.junctions) < areamod.MIN_JUNCTIONS:
+            raise OutsideArea("almost no roads are mapped around this place in OpenStreetMap, so no "
+                              "ambulance can be routed there. Call 108.")
+        mark_police_posts(sub, CityLayout(auto_police_posts=areamod.POLICE_POSTS))
+        now = self.now()
+        rng = random.Random(f"{aid}:{center}")
+        pre = f"{aid}."
+        # Real hospitals from the map, nearest first, each on its own nearby main road.
+        hospitals, used = {}, set()
+        found = sorted(areamod.hospitals_in(data), key=lambda h: distance_m(h[1], center))
+        for hname, hpos in found:
+            if len(hospitals) >= 4:
+                break
+            if not (bbox[0] <= hpos[0] <= bbox[2] and bbox[1] <= hpos[1] <= bbox[3]):
+                continue
+            j = sub.nearest_main_junction(hpos, 300)
+            if j in used or distance_m(sub.junctions[j].pos, hpos) > 600:
+                continue
+            used.add(j)
+            hid = f"{aid}H{len(hospitals) + 1}"
+            hospitals[hid] = Hospital(hid, f"{hname} (demo beds)", pre + j,
+                                      {"general", "emergency", "trauma", "cardiology"},
+                                      rng.randint(1, 5), rng.randint(5, 15) * 60.0, now)
+        if not hospitals:
+            hid = f"{aid}H1"
+            j = sub.nearest_main_junction(center, 800)
+            hospitals[hid] = Hospital(hid, "Demo hospital (none mapped here)", pre + j,
+                                      {"general", "emergency", "trauma", "cardiology"}, 4, 600.0, now)
+        ambulances = {}
+        for k, (east, north, kind) in enumerate([(-700, 500, "ALS"), (700, -500, "BLS")]):
+            j = sub.nearest_main_junction(offset(center, east, north), 500)
+            amb_id = f"{aid}A{k + 1}"
+            ambulances[amb_id] = Ambulance(amb_id, f"DEMO {aid}-{k + 1}", kind, sub.junctions[j].pos, "", last_update=now)
+        self.net.merge_area(aid, sub)
+        noise = {sid: self.rng.uniform(0.75, 1.5) for sid in self.net.segments if sid.startswith(pre)}
+        self.truth_noise = {**self.truth_noise, **noise}
+        self.hospitals = {**self.hospitals, **hospitals}
+        self.ambulances = {**self.ambulances, **ambulances}
+        area = Area(aid, name, tuple(center), tuple(bbox), created, now, list(hospitals), list(ambulances))
+        if self.simulate:
+            for i in range(areamod.DEMO_CARS):
+                cid = f"{aid}C{i}"
+                self._spawn_car(cid, aid)
+                area.cars.append(cid)
+        self.areas = {**self.areas, aid: area}
+        police = [pre + j for j, x in sub.junctions.items() if x.police_post]
+        if self.on_new_places:
+            self.on_new_places(list(hospitals.values()), list(ambulances.values()), police)
+        self.publish("dispatch", {"type": "area", "area": area.json()})
+        return area
+
+    def _evict_areas(self, keep: str = "") -> None:
+        """Keep at most MAX_AREAS: drop the one used longest ago that has no trip under way."""
+        while len(self.areas) > areamod.MAX_AREAS:
+            busy = {self.area_at(e.pos) for e in self.emergencies.values() if e.status != "closed"}
+            idle = [a for a in self.areas.values() if a.id not in busy and a.id != keep]
+            if not idle:
+                return
+            self.remove_area(min(idle, key=lambda a: a.last_used).id)
+
+    def remove_area(self, aid: str) -> None:
+        a = self.areas[aid]
+        gone_e = [e.id for e in self.emergencies.values() if self.area_at(e.pos) == aid]
+        self.areas = {k: v for k, v in self.areas.items() if k != aid}
+        self.emergencies = {k: v for k, v in self.emergencies.items() if k not in gone_e}  # closed ones: still in the store
+        self.ambulances = {k: v for k, v in self.ambulances.items() if k not in a.ambulances}
+        self.hospitals = {k: v for k, v in self.hospitals.items() if k not in a.hospitals}
+        self.cars = {k: v for k, v in self.cars.items() if k not in a.cars}
+        self.net.remove_area(aid)
+        self.truth_noise = {k: v for k, v in self.truth_noise.items() if k in self.net.segments}
+        if self.store is not None:
+            self.store.delete_area(aid)
+        self.publish("dispatch", {"type": "area_removed", "id": aid})
+
+    def _restore_areas(self) -> None:
+        for aid, _name, blob, created in self.store.areas():
+            try:
+                d = areamod.unpack(blob)
+                self._add_area(aid, d["osm"], tuple(d["center"]), tuple(d["bbox"]), created)
+            except Exception:  # noqa: BLE001 - a bad saved area must not stop the server
+                self.store.delete_area(aid)
+                continue
+            self._area_n = max(self._area_n, int(aid[1:]) if aid[1:].isdigit() else 0)
+        self._evict_areas()
+
+    def areas_json(self) -> list[dict]:
+        return [a.json() for a in self.areas.values()]
 
     def sms_text(self, profile_id: str, pos: LatLng) -> str:
         return f"SOS {profile_id} {pos[0]:.5f},{pos[1]:.5f}"
@@ -826,7 +989,13 @@ class System:
                     if seg.main:
                         self.traffic.set_map_speed(sid, self.true_speed(sid, now) * self.rng.uniform(0.9, 1.1), now)
         # Estimate traffic and learn each road's usual speed, from real or simulated phones alike.
-        self.estimates = self.traffic.estimate_all(now)
+        # The estimates only feed the map and the learning, so every 2 s (real time) is enough.
+        # With several areas loaded this is the most costly step: then it runs less often
+        # (about every 10 s with 7 areas), to stay light on a small server.
+        every = max(ESTIMATE_EVERY_S, len(self.net.segments) / 4000 * 1.5)
+        if time.monotonic() - self._last_est >= every or not self.estimates:
+            self._last_est = time.monotonic()
+            self.estimates = self.traffic.estimate_all(now)
         if now - self._last_usual >= 300:
             self._last_usual = now
             learned = []
@@ -1000,30 +1169,51 @@ class System:
             "server_time": self.now(),
         }
 
-    def network_json(self) -> dict:
+    def network_json(self, area: str = "") -> dict:
+        """The roads of one area ("" is the first map)."""
+        net = self.net
+        a = self.areas.get(area)
+        if area and not a:
+            raise KeyError(area)
+        if a:
+            a.last_used = self.now()
+        js = [j for j in net.junctions.values() if net.area(j.id) == area]
+        segs = [s for s in net.segments.values() if net.area(s.start) == area]
         return {
-            "junctions": [{"id": j.id, "pos": list(j.pos), "police": j.police_post, "name": j.name}
-                          for j in self.net.junctions.values()],
+            "junctions": [{"id": j.id, "pos": list(j.pos), "police": j.police_post, "name": j.name} for j in js],
             "segments": [{"id": s.id, "start": s.start, "end": s.end, "free_flow": s.free_flow_kmph,
                           "length_m": round(s.length_m), "road": s.road, "main": s.main,
                           "points": [[round(p[0], 6), round(p[1], 6)] for p in s.points]}
-                         for s in self.net.segments.values()],
-            "name": self.net.name,
+                         for s in segs],
+            "name": a.name if a else net.name,
+            "area": area,
         }
 
-    def traffic_json(self) -> dict:
-        """Road speeds for the map. Built once per traffic update, not once per request."""
+    def traffic_json(self, areas: set[str] | None = None) -> dict:
+        """Road speeds for the map, for some areas or all. Built once per traffic update, not per request."""
         est = self.estimates or self.traffic.estimate_all(self.now())
         if getattr(self, "_traffic_cache", (None,))[0] is not est:
-            self._traffic_cache = (est, {sid: {"v": x.speed_kmph, "status": x.status, "src": x.source, "n": x.vehicles}
-                                         for sid, x in est.items()})
-        return self._traffic_cache[1]
+            by: dict[str, dict] = {}
+            for sid, x in est.items():
+                seg = self.net.segments.get(sid)
+                if seg is None:
+                    continue
+                by.setdefault(self.net.area(seg.start), {})[sid] = {
+                    "v": x.speed_kmph, "status": x.status, "src": x.source, "n": x.vehicles}
+            self._traffic_cache = (est, by, {k: v for d in by.values() for k, v in d.items()})
+        if areas is None:
+            return self._traffic_cache[2]
+        out: dict = {}
+        for a in areas:
+            out.update(self._traffic_cache[1].get(a, {}))
+        return out
 
-    def state_json(self, traffic: bool = True) -> dict:
+    def state_json(self, traffic: bool = True, areas: set[str] | None = None) -> dict:
         now = self.now()
         return {
             "time": now, "speed": self.clock.speed,
-            "traffic": self.traffic_json() if traffic else {},
+            "traffic": self.traffic_json(areas) if traffic else {},
+            "areas": self.areas_json(),
             "ambulances": [self._amb_json(a) for a in self.ambulances.values()],
             "hospitals": [{"id": h.id, "name": h.name, "junction": h.junction, "pos": list(self.net.junctions[h.junction].pos),
                            "specialties": sorted(h.specialties), "free_beds": h.free_beds, "waiting_s": h.waiting_s,

@@ -21,6 +21,7 @@ from . import auth as authmod
 from . import store as storemod
 from .auth import AuthError, Session, phone_key
 from .dispatch import Triage
+from .areas import MapBusy
 from .system import OutsideArea, System
 
 log = logging.getLogger("smart_ambulance")
@@ -49,6 +50,8 @@ if SIMULATE:
     # Simulated city only: demo staff accounts, password "demo". Never with real data.
     auth.seed_demo(system.hospitals.values(), system.ambulances.values(),
                    [j for j, jn in system.net.junctions.items() if jn.police_post])
+    # Places loaded later, anywhere in India, get demo accounts the same way.
+    system.on_new_places = lambda hs, ams, police: auth.seed_demo(hs, ams, police)
 SMS_GATEWAY_KEY = os.environ.get("SMS_GATEWAY_KEY", "")
 
 
@@ -308,16 +311,60 @@ def me(s: Session = Depends(current)):
 
 # ------------------------------------------------------------------- REST
 @app.get("/api/network")
-def network():
-    return system.network_json()  # the road map is public
+def network(area: str = ""):
+    """The road map is public. Without area: the first map; area=R1 etc.: a place loaded later."""
+    try:
+        return system.network_json(area)
+    except KeyError:
+        raise HTTPException(404, "no such area (it may have been unloaded: reload the page)")
+
+
+@app.get("/api/areas")
+def list_areas():
+    """Places loaded on demand, besides the first map."""
+    return {"auto": system.auto_areas, "areas": system.areas_json(), "base": system.net.name}
+
+
+class PlaceIn(BaseModel):
+    lat: float = Field(ge=-90, le=90)
+    lng: float = Field(ge=-180, le=180)
+
+
+MAP_BUSY = ("The map service is busy, so the roads for this place could not be loaded. "
+            "Try again in a minute. In an emergency call 108.")
+
+
+def _ensure(pos):
+    try:
+        return system.ensure_area(pos)
+    except MapBusy:
+        raise HTTPException(503, MAP_BUSY)
+
+
+@app.post("/api/areas/prepare")
+def prepare_area(body: PlaceIn, _: Session = Depends(current)):
+    """Load the roads around a place before the SOS is sent (the SOS screen calls this as soon
+    as the phone knows where it is). Returns the area, or null when the first map covers it."""
+    try:
+        a = _ensure((body.lat, body.lng))
+    except OutsideArea as exc:
+        raise HTTPException(422, str(exc))
+    return {"area": a.json() if a else None}
+
+
+def _areas_param(areas: str | None) -> set[str] | None:
+    if areas is None:
+        return None
+    return {"" if x.strip() == "base" else x.strip() for x in areas.split(",")}
 
 
 @app.get("/api/state")
-def state(traffic: bool = True, s: Session = Depends(role(*STAFF))):
-    st = system.state_json(traffic=traffic)
+def state(traffic: bool = True, areas: str | None = None, s: Session = Depends(role(*STAFF))):
+    """areas: which areas' traffic to send, comma-separated ("base" is the first map); default all."""
+    st = system.state_json(traffic=traffic, areas=_areas_param(areas))
     if s.role == "dispatcher":
         return st
-    keep = {k: st[k] for k in ("time", "speed", "traffic", "hospitals", "ambulances")}
+    keep = {k: st[k] for k in ("time", "speed", "traffic", "hospitals", "ambulances", "areas")}
     active = [e for e in system.emergencies.values() if e.status != "closed"]
     if s.role == "hospital":
         keep["emergencies"] = [system.emergency_json(e, for_hospital=True) for e in active if e.hospital == s.scope]
@@ -402,8 +449,15 @@ def sos(body: SOSIn, s: Session = Depends(role("patient", "dispatcher"))):
                 deny()
         body.phone = body.phone or s.scope
     pos = (body.lat, body.lng) if body.lat is not None and body.lng is not None else None
+    if pos is not None:
+        try:
+            _ensure(pos)
+        except OutsideArea as exc:
+            raise HTTPException(422, str(exc))
     try:
         e = system.sos(pos, body.profile_id, body.phone, body.language, body.source, body.booked_by)
+    except MapBusy:
+        raise HTTPException(503, MAP_BUSY)
     except OutsideArea as exc:  # the screens show this one differently: the phone works, the place is not covered
         raise HTTPException(422, str(exc))
     except ValueError as exc:
@@ -421,6 +475,8 @@ def sms_inbound(body: SmsIn, request: Request, x_gateway_key: str = Header("")):
             deny()
     try:
         e = system.sos_from_sms(body.sender, body.body)
+    except MapBusy:
+        raise HTTPException(503, MAP_BUSY)
     except ValueError as exc:
         bad(exc)
     return {"id": e.id, "code": e.code}

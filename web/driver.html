@@ -37,8 +37,13 @@ async function init() {
   live(`/ws/driver/${did}`, (m) => { if (m.type === "alert") showAlert(m.alert_id); });
   setInterval(send, 2000);
 }
+let areasAt = null;
 async function send() {
   if (!pos) return;
+  if (!areasAt || Math.abs(areasAt[0] - pos[0]) + Math.abs(areasAt[1] - pos[1]) > 0.01) {  // roads where the car is
+    areasAt = pos;
+    rawApi("/api/areas").then((r) => map.syncAreas(r.areas, { points: [pos] })).catch(() => {});
+  }
   if (!$("#gps").checked) heading = Number($("#heading").value);
   map.marker("me", "me", pos, "You", { heading });
   $("#me").textContent = `Your car: ${pos[0].toFixed(5)}, ${pos[1].toFixed(5)}, heading ${heading}°`;

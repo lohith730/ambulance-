@@ -14,7 +14,7 @@
 <script>
 const code = new URLSearchParams(location.search).get("code");
 const STEPS = ["assigned", "on_the_way", "arrived", "to_hospital", "reached"];
-let map, framed = null, trip = null, ended = false, lastRecv = Date.now() / 1000;
+let map, framed = null, trip = null, ended = false, lastRecv = Date.now() / 1000, areasAsked = false;
 
 async function init() {
   $("#langbox").append(langPicker(draw));
@@ -48,14 +48,22 @@ function draw() {
     info.append(h("div", { class: "kv" },
       h("b", {}, t("vehicle")), trip.ambulance.vehicle_no,
       h("b", {}, t("lastUpdate")), h("span", { style: age > 15 ? "color:var(--signal);font-weight:700" : "" }, `${age} s ${t("ago")}`)),
-      h("div", { class: "row" }, h("a", { class: "btn primary", href: `tel:${trip.ambulance.crew_phone}` }, t("callCrew"))));
+      ...(trip.ambulance.crew_phone ? [h("div", { class: "row" }, h("a", { class: "btn primary", href: `tel:${trip.ambulance.crew_phone}` }, t("callCrew")))] : []));
     map.marker("amb", "ambulance", trip.ambulance.pos, "", { heading: trip.ambulance.heading });
   }
   if (ended) info.append(h("p", {}, t("ended")));
   map.marker("pt", "patient", trip.patient_pos, "");
+  if (!areasAsked) {  // a trip in a place loaded on demand: draw its roads too
+    areasAsked = true;
+    rawApi("/api/areas").then((r) => map.syncAreas(r.areas, { points: [trip.patient_pos] })).catch(() => {});
+  }
   if (trip.hospital) map.marker("hsp", "hospital", trip.hospital.pos, shortName(trip.hospital.name));
   map.setRoutes([{ points: trip.route }]);
-  if (trip.route && trip.route.length && framed !== trip.status) { framed = trip.status; map.frame(trip.route); }
+  if (map.loaded && framed !== trip.status) {  // wait for the map: the trip may be anywhere in India
+    framed = trip.status;
+    const amb = trip.ambulance ? trip.ambulance.pos : trip.patient_pos;
+    map.frame(trip.route && trip.route.length >= 2 ? trip.route : [trip.patient_pos, amb]);
+  }
 }
 init();
 </script></body></html>

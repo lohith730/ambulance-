@@ -32,7 +32,7 @@ async function init() {
   sel.value = localStorage.getItem("junction") || sel.options[0].value;
   if (me.role === "police") { sel.value = me.scope; sel.disabled = true; }
   sel.onchange = () => { localStorage.setItem("junction", sel.value); connect(); };
-  map = new CityMap($("#map"), net, { onSegment: (sid) => { seg = sid; const t = map.info[sid]; $("#seg").textContent = `Road ${sid}${t ? `: ${Math.round(t.v)} km/h, ${t.status}` : ""}`; }, padding: panelPadding });
+  map = new CityMap($("#map"), net, { onArea: (n) => addPosts(n, me), onSegment: (sid) => { seg = sid; const t = map.info[sid]; $("#seg").textContent = `Road ${sid}${t ? `: ${Math.round(t.v)} km/h, ${t.status}` : ""}`; }, padding: panelPadding });
   $("#legend").append(legend());
   document.querySelectorAll("button[data-kind]").forEach((b) => b.onclick = async () => {
     if (!seg) { $("#seg").textContent = "Click a road on the map first."; return; }
@@ -41,6 +41,13 @@ async function init() {
   });
   connect();
   setInterval(refresh, 1000);
+}
+// Police posts of places loaded later (anywhere in India) join the list.
+function addPosts(n, me) {
+  const sel = $("#junction");
+  const have = new Set([...sel.options].map((o) => o.value));
+  sel.append(...n.junctions.filter((j) => j.police && !have.has(j.id)).map((j) => h("option", { value: j.id }, `${j.name} (${n.name})`)));
+  if (me.role === "police" && sel.value !== me.scope && have.size < sel.options.length) { sel.value = me.scope; connect(); }
 }
 function connect() {
   sock && sock.stop();
@@ -65,6 +72,7 @@ function drawAlerts() {
 }
 async function refresh() {
   const st = await api("/api/state");
+  map.syncAreas(st.areas, { all: true });
   window.simSpeed = st.speed;
   map.setTraffic(st.traffic);
   const trips = st.emergencies.filter((e) => e.ambulance && ["assigned", "on_the_way", "to_hospital"].includes(e.status));

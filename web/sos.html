@@ -14,6 +14,7 @@
       <label class="field">Who needs help <select id="profile"></select></label>
       <label class="row" style="margin-top:12px"><input type="checkbox" id="family"> <span id="familyLbl"></span></label>
       <p class="where" id="where"></p>
+      <p class="where" id="prep" hidden aria-live="polite"></p>
     </div>
   </div>
 </main>
@@ -26,6 +27,41 @@ const FIRST_AID = {
   trauma: ["Press firmly on the wound with a clean cloth.", "Do not remove anything stuck in the wound.", "Keep the person still and warm."],
   default: ["Stay with the person and keep them calm.", "If they are unconscious but breathing, turn them on their side.", "Keep the phone near you: the ambulance crew may call."],
 };
+
+// ---- roads for the place -------------------------------------------------------------
+// The server has roads for a few places. Anywhere else in India it downloads them (from
+// OpenStreetMap) the first time someone needs them: that is started as soon as the phone
+// knows where it is, so it is usually done before the countdown ends.
+const PREP = { at: null, job: null, area: null, error: null };
+const LOAD_MS = 150000;
+
+function prepare(p) {
+  if (!p) return Promise.resolve();
+  if (PREP.at && distance(PREP.at, p) < 800 && !PREP.error) return PREP.job;
+  Object.assign(PREP, { at: p, area: null, error: null });
+  const shown = setTimeout(showPrep, 400);  // only say "loading" when it is not instant
+  PREP.job = api("/api/areas/prepare", { lat: p[0], lng: p[1] }, "POST", LOAD_MS).then(async (r) => {
+    PREP.area = r.area;
+    if (r.area) await map.syncAreas([r.area], { all: true });
+  }).catch((e) => { PREP.error = e; }).finally(() => { clearTimeout(shown); PREP.job = null; showPrep(); });
+  return PREP.job;
+}
+
+function showPrep() {
+  const el = $("#prep");
+  if (!el) return;
+  el.hidden = false;
+  if (PREP.job) el.replaceChildren(h("span", { class: "spin" }), "Loading the roads around this place. The first time takes up to a minute.");
+  else if (PREP.error && PREP.error.status === 422) el.replaceChildren(icon("circle-alert", 16), PREP.error.message);
+  else if (PREP.error) el.replaceChildren(icon("circle-alert", 16), "The roads for this place could not be loaded yet. SOS will try again.");
+  else if (PREP.area) el.replaceChildren(icon("map-pin", 16), `Roads, hospitals and demo ambulances loaded for ${PREP.area.name}.`);
+  else el.hidden = true;
+}
+
+function distance(a, b) {
+  const k = Math.PI / 180, x = (b[1] - a[1]) * k * Math.cos((a[0] + b[0]) / 2 * k), y = (b[0] - a[0]) * k;
+  return Math.hypot(x, y) * 6371000;
+}
 
 // ---- the phone's location -------------------------------------------------------------
 // Pressing SOS asks the phone for its position while the countdown runs, and keeps the most
@@ -87,6 +123,7 @@ async function init() {
   const net = await api("/api/network");
   map = new CityMap($("#map"), net, { markerScale: 2, onClick: (p) => { pos = p; posFrom = "map"; showPos(); },
     padding: () => ({ top: 70, left: 30, right: 30, bottom: Math.min(innerHeight * 0.55, 520) }) });
+  rawApi("/api/areas").then((r) => map.syncAreas(r.areas)).catch(() => {});  // outlines of places loaded so far
   $("#locate").prepend(icon("locate-fixed", 16));
   $("#locate").onclick = () => { posFrom = null; startGps(); showPos(); flyToPos(); };
   // Already allowed before: show where they are straight away, without asking.
@@ -95,13 +132,14 @@ async function init() {
 }
 
 let flown = false;
-function flyToPos() {
-  if (!pos || !map.map) return;
+function flyToPos(tries = 0) {
+  if (!pos) return;
+  if (!map.loaded) { if (tries < 40) setTimeout(() => flyToPos(tries + 1), 250); return; }  // map still starting
   map.map.flyTo({ center: [pos[1], pos[0]], zoom: 15, duration: reducedMotion() ? 0 : 1500 });
 }
 
 function showPos() {
-  if (pos) map.marker("me", "patient", pos, "You");
+  if (pos) { map.marker("me", "patient", pos, "You"); prepare(pos); }
   if (pos && posFrom === "gps" && !flown) { flown = true; flyToPos(); }
   $("#where").replaceChildren(...locationLine());
   const live = $("#cdWhere");
@@ -151,13 +189,21 @@ async function send() {
   const body = { profile_id: $("#profile").value || null, language: getLang(), source: family ? "family" : "app",
     booked_by: family ? "Relative (via app)" : "" };
   if (pos && !family) { body.lat = pos[0]; body.lng = pos[1]; }
+  if (pos && !family && (PREP.job || PREP.error || !PREP.at || distance(PREP.at, pos) >= 800)) {
+    $("#screen").replaceChildren(h("div", { class: "card", style: "text-align:center" },
+      h("p", { class: "where", style: "justify-content:center;font-size:17px;font-weight:650" }, h("span", { class: "spin" }), "Loading the roads around you…"),
+      h("p", { class: "muted" }, "This place is new to the test server, so its roads, hospitals and demo ambulances are being loaded from OpenStreetMap. It takes up to a minute, once.")));
+    if (PREP.error) PREP.at = null;  // try again
+    await prepare(pos);
+  }
   try {
-    const r = await api("/api/sos", body);
+    const r = await api("/api/sos", body, "POST", LOAD_MS);
     stopGps();
     sessionStorage.setItem("trip", JSON.stringify(r));
     renderSent(r);
   } catch (e) {
     if (e.status === 422) return renderOutside(e.message);
+    if (e.status === 503) return renderBusy(e.message);
     // No internet or no server: prepare the SMS for the user to send.
     renderSms(e.message);
   }
@@ -175,16 +221,27 @@ function renderNoLocation() {
       h("button", { onclick: () => { clearInterval(wait); render(); } }, t("cancel")))));
 }
 
-// The phone works, but this place has no road data on this test server.
+// The phone works, but no ambulance can be routed to this place on this test server.
 function renderOutside(why) {
   stopGps();
-  posFrom = null;  // the next SOS needs a place tapped inside the box
+  posFrom = null;  // the next SOS needs another place
   $("#screen").replaceChildren(h("div", { class: "card" },
-    h("h2", {}, "Outside the test area"),
+    h("h2", {}, "This place cannot be served"),
     h("p", {}, why.charAt(0).toUpperCase() + why.slice(1)),
-    h("p", { class: "muted" }, "This test version only covers the roads inside the dashed box on the map. To try it, tap a place inside the box and press SOS again."),
+    h("p", { class: "muted" }, "The test version works anywhere in India where OpenStreetMap has roads. To try it, tap another place on the map, or one inside a dashed box, and press SOS again."),
     h("div", { class: "row" }, h("a", { class: "btn danger", href: "tel:108" }, t("call108")),
       h("button", { onclick: () => { render(); showArea(); } }, "Try a place in the test area"))));
+}
+
+// The map service (OpenStreetMap's Overpass servers) did not answer.
+function renderBusy(why) {
+  PREP.at = null;
+  $("#screen").replaceChildren(h("div", { class: "card" },
+    h("h2", {}, "Map service busy"),
+    h("p", {}, why),
+    h("div", { class: "row" }, h("a", { class: "btn danger", href: "tel:108" }, t("call108")),
+      h("button", { class: "primary", onclick: () => send() }, "Try again"),
+      h("button", { onclick: () => render() }, t("cancel")))));
 }
 
 function showArea() {

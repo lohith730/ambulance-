@@ -56,10 +56,15 @@ function connect() {
   });
   poll();
 }
+let areaFramed = false;
 async function poll() {
-  const st = await api("/api/state");
+  const st = await api(`/api/state?areas=${map.areasParam()}`);
   map.setTraffic(st.traffic);
   const me = st.ambulances.find((a) => a.id === $("#amb").value);
+  // An ambulance in a place loaded on demand: draw that place's roads and go there once.
+  map.syncAreas(st.areas, { points: [me.pos] }).then((added) => {
+    if (added.length && !areaFramed) { areaFramed = true; map.map && map.map.flyTo({ center: [me.pos[1], me.pos[0]], zoom: 14 }); }
+  });
   map.marker("me", "ambulance", me.pos, "", { heading: me.heading });
   const e = st.emergencies.find((x) => x.ambulance && x.ambulance.id === me.id && !["reached", "closed"].includes(x.status));
   current = e || null;

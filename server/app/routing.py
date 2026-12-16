@@ -76,7 +76,7 @@ class Router:
     ambulance_factor: float = 1.0  # ambulance time / car time, tuned from recorded trips
     last_expanded: int = 0         # junctions the last search looked at (for tests and tuning)
     _top: tuple[float, int] = field(default=(0.0, -1), repr=False)
-    _lm: tuple[list[tuple[dict, dict]], int] = field(default=([], -1), repr=False)
+    _lm: tuple[dict[str, list[tuple[dict, dict]]], int] = field(default=({}, -1), repr=False)
 
     def seg_time(self, sid: str, now: float, seconds_ahead: float) -> float:
         seg = self.net.segments[sid]
@@ -86,7 +86,7 @@ class Router:
 
     def top_speed_mps(self) -> float:
         """Highest speed any road can be planned at (metres per second)."""
-        n = len(self.net.segments)
+        n = self.net.version
         if self._top[1] != n:  # recompute if roads were added
             ff = max((s.free_flow_kmph for s in self.net.segments.values()), default=1.0)
             self._top = (ff * MAX_SPEED_FACTOR / 3.6, n)
@@ -115,12 +115,16 @@ class Router:
                     heapq.heappush(heap, (t + dt, nxt))
         return best
 
-    def landmarks(self) -> list[tuple[dict, dict]]:
-        """(times from L, times to L) for each landmark L; rebuilt if roads are added."""
-        n = len(self.net.segments)
-        if self._lm[1] == n:
-            return self._lm[0]
-        js = list(self.net.junctions)
+    def landmarks(self, area: str = "") -> list[tuple[dict, dict]]:
+        """(times from L, times to L) for each landmark L of one area; rebuilt when roads change.
+        Areas are separate road maps, so each gets its own landmarks."""
+        v = self.net.version
+        if self._lm[1] != v:
+            self._lm = ({}, v)
+        cache = self._lm[0]
+        if area in cache:
+            return cache[area]
+        js = [j for j in self.net.junctions if self.net.area(j) == area]
         chosen: list[str] = []
         if js:
             pos = self.net.junctions
@@ -135,15 +139,14 @@ class Router:
                 for j in js:
                     near[j] = min(near[j], distance_m(pos[j].pos, pos[nxt].pos))
                 nxt = max(js, key=lambda j: near[j])
-        lm = [(self._min_times(L, False), self._min_times(L, True)) for L in chosen]
-        self._lm = (lm, n)
-        return lm
+        cache[area] = [(self._min_times(L, False), self._min_times(L, True)) for L in chosen]
+        return cache[area]
 
     def time_left_estimate(self, j: str, dst: str) -> float:
         """A lower bound on the time from junction j to dst (the A* heuristic)."""
         d = distance_m(self.net.junctions[j].pos, self.net.junctions[dst].pos)
         best = d / self.top_speed_mps()
-        for frm, to in self.landmarks():
+        for frm, to in self.landmarks(self.net.area(dst)):
             if j in frm and dst in frm:
                 best = max(best, frm[dst] - frm[j])
             if j in to and dst in to:
@@ -155,6 +158,8 @@ class Router:
         """Time-dependent A* (or Dijkstra with astar=False). start_offset_s: time already needed
         to reach src. penalty multiplies a road's time and must be >= 1 (used for alternatives)."""
         penalty = penalty or {}
+        if self.net.area(src) != self.net.area(dst):
+            return None  # separate road maps: no road joins them
         memo: dict[str, float] = {}
 
         def h(j: str) -> float:

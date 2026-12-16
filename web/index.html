@@ -59,9 +59,10 @@
     <div><h3 data-ic="map-pin">The map covers India</h3>
       <p>Pan and zoom anywhere in the country. Borders are not drawn: maps shown in India must use the official
         boundary, and the free map data does not have it.</p></div>
-    <div><h3 data-ic="route">Routing works in the test area</h3>
-      <p>Ambulances, traffic and routes exist only inside the dashed area, where the road data is loaded. An SOS from
-        anywhere else is refused with a reminder to call 108.</p></div>
+    <div><h3 data-ic="route">Works anywhere in India</h3>
+      <p>The first SOS from a new place loads its real roads and hospitals from OpenStreetMap, which takes up to a
+        minute, and puts two demo ambulances there. After that the place works like the pilot area. Each dashed box on
+        the map is a place loaded so far; old idle ones are unloaded to keep the free server fast.</p></div>
     <div><h3 data-ic="activity">Live data</h3>
       <p>Every screen updates over a WebSocket as things happen: ambulance positions, road speeds, police alerts and
         hospital requests. Road speeds come from TomTom when a key is set, otherwise from the simulation.</p></div>
@@ -92,6 +93,9 @@ $("#ctaSos").prepend(icon("siren", 18));
       ? `Test area: ${net.name}, with ${net.junctions.length.toLocaleString("en-IN")} junctions and ${posts.length} police posts from real road data.`
       : `Test area: a simulated grid of ${net.junctions.length} junctions with ${posts.length} police posts.`;
     if (posts[0]) $("#policeUser").textContent = `User: police-${posts[0].id}, or another post`;
+    const more = (await rawApi("/api/areas")).areas;
+    window.homeMap.syncAreas(more);  // outlines only: their roads load when someone opens them
+    if (more.length) $("#mapnote").textContent += ` Also loaded: ${more.map((a) => a.name).join(", ")}.`;
   } catch (e) {
     $("#mapnote").className = "note";
     $("#mapnote").textContent = `The server did not answer (${e.message}). Wait a minute and reload: the free server sleeps when nobody uses it.`;

@@ -48,8 +48,9 @@ async function init() {
 
 async function onMapClick(pos) {
   if (mode() !== "sos") return;
+  if (!map.areaAt(pos)) $("#hint").textContent = "Placing the test SOS. A new place first loads its roads from OpenStreetMap: up to a minute.";
   try {
-    const r = await api("/api/sos", { lat: pos[0], lng: pos[1], phone: "+91-99999-00000", source: "app" });
+    const r = await api("/api/sos", { lat: pos[0], lng: pos[1], phone: "+91-99999-00000", source: "app" }, "POST", 150000);
     selected = r.id;
     $("#hint").textContent = `Test SOS ${r.id} placed. Answer the call-back questions below.`;
   } catch (e) { $("#hint").textContent = e.message; }
@@ -67,6 +68,7 @@ async function onSegment(sid) {
 
 async function refresh() {
   state = await api("/api/state");
+  map.syncAreas(state.areas, { all: true });  // places anywhere in India, loaded on demand
   map.setTraffic(state.traffic);
   $("#clock").textContent = state.speed === 1 ? `Time ${fmtTime(state.time)}, real time` : `Simulated time ${fmtTime(state.time)}, running ${state.speed}× real time`;
   for (const hsp of state.hospitals) map.marker("h" + hsp.id, "hospital", hsp.pos, `${shortName(hsp.name)}, ${hsp.free_beds} beds`);
