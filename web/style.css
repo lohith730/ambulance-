@@ -280,12 +280,44 @@ main.phone > .topbar > * { pointer-events: auto; }
 .legend-area i { background: none; border-top: 2px dashed var(--ink); height: 0; border-radius: 0; }
 
 /* ---------- sign-in ---------- */
-.signin-veil { position: fixed; inset: 0; background: rgba(14, 42, 71, .55); backdrop-filter: blur(3px); display: flex; align-items: center; justify-content: center; z-index: 1000; padding: var(--s4); }
-.signin { width: min(400px, 100%); display: flex; flex-direction: column; gap: var(--s3); border: 0; border-top: 5px solid var(--signal); border-radius: var(--r-sheet); padding: var(--s6); box-shadow: var(--lift); }
-.signin h2 { font-size: 24px; margin-bottom: 0; }
-.signin label { display: flex; flex-direction: column; gap: 6px; font-weight: 600; }
-.signin button { min-height: 44px; }
-.signin-err { color: #a10f20; min-height: 1em; margin: 0; font-size: 14px; }
+.signin-veil { position: fixed; inset: 0; background: rgba(14, 42, 71, .55); backdrop-filter: blur(4px); display: flex; align-items: center; justify-content: center; z-index: 1000; padding: var(--s4); overflow-y: auto; animation: veil-in .18s ease-out; }
+.signin { width: min(420px, 100%); max-height: calc(100dvh - 32px); overflow-y: auto; display: flex; flex-direction: column; gap: var(--s3); border: 0; border-top: 5px solid var(--signal); border-radius: var(--r-sheet); padding: var(--s6); box-shadow: var(--lift); margin: 0; animation: sheet-in .22s cubic-bezier(.2, .8, .2, 1); }
+.si-brand { display: flex; align-items: center; gap: 8px; font-weight: 750; font-size: 14px; font-stretch: 87.5%; color: var(--ink); }
+.signin h2 { font-size: 26px; font-weight: 780; font-stretch: 75%; margin: 4px 0 0; line-height: 1.1; }
+.si-sub { margin: -6px 0 0; color: var(--asphalt); font-size: 14px; }
+.si-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 2px; padding: 3px; background: #eef1ef; border-radius: var(--r-ctl); margin-bottom: var(--s3); }
+.si-tabs button { min-height: 38px; border: 0; background: transparent; color: var(--asphalt); font-size: 14px; border-radius: 6px; }
+.si-tabs button:hover { background: rgba(255, 255, 255, .6); color: var(--ink); }
+.si-tabs button.on { background: var(--sheet); color: var(--ink); box-shadow: var(--lift-sm); }
+.si-form { display: flex; flex-direction: column; gap: 14px; }
+.si-form[hidden] { display: none; }
+.si-form + .si-form { margin-top: 14px; }
+.signin .field span { color: var(--ink); font-size: 13.5px; }
+.signin .field[hidden] { display: none; }
+.signin input, .signin select { font-size: 16px; min-height: 46px; width: 100%; }
+.signin .hint { font-weight: 450; font-size: 12.5px; color: var(--asphalt); }
+.signin button.wide { width: 100%; min-height: 48px; font-size: 15.5px; margin-top: 4px; }
+.signin button.busy { cursor: progress; opacity: .85; }
+.signin button.busy::before { content: ""; width: 16px; height: 16px; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; animation: spin .7s linear infinite; }
+.pw { position: relative; }
+.pw input { padding-right: 68px; }
+.pw .pw-toggle { position: absolute; right: 5px; top: 50%; transform: translateY(-50%); min-height: 34px; padding: 4px 10px; border: 0; background: transparent; font-size: 13px; color: var(--lane); }
+.pw .pw-toggle:hover { background: #eef1ef; }
+.si-status { display: flex; gap: 12px; align-items: flex-start; background: var(--sodium-tint); border-radius: var(--r-ctl); padding: 12px 14px; font-size: 13.5px; }
+.si-status[hidden] { display: none; }
+.si-status b { display: block; font-size: 14px; margin-bottom: 2px; }
+.spin { flex: none; width: 18px; height: 18px; margin-top: 1px; border-radius: 50%; border: 2.5px solid var(--sodium); border-right-color: transparent; animation: spin .8s linear infinite; }
+.si-demo { margin: 12px 0 0; font-size: 13px; color: var(--asphalt); }
+.signin-err { color: #a10f20; margin: 0; font-size: 14px; font-weight: 550; }
+.signin-err:empty { display: none; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@keyframes veil-in { from { opacity: 0; } }
+@keyframes sheet-in { from { opacity: 0; transform: translateY(12px); } }
+@media (max-width: 520px) {
+  .signin-veil { align-items: flex-end; padding: 0; }
+  .signin { width: 100%; max-height: 94dvh; border-radius: var(--r-sheet) var(--r-sheet) 0 0; padding: var(--s5) var(--s4) calc(var(--s5) + env(safe-area-inset-bottom)); }
+  @keyframes sheet-in { from { transform: translateY(40px); opacity: 0; } }
+}
 
 /* ---------- hospital ---------- */
 main.desk { max-width: 1100px; padding: var(--s5) var(--s4) var(--s8); }
@@ -336,4 +368,12 @@ footer.small { color: var(--asphalt); font-size: 13px; border-top: 1px solid var
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+
+/* Small screens: a compact legend, and no ambulance labels crowding the hospital names. */
+@media (max-width: 520px) {
+  .mapbox .legend { left: var(--s2); right: var(--s2); top: var(--s2); justify-content: center; gap: 4px 10px; padding: 6px 10px; border-radius: 12px; font-size: 11.5px; }
+  .legend i { width: 14px; margin-right: 4px; }
+  .mk-amb .mk-label { display: none; }
+  .mk-label { font-size: 10.5px; }
 }

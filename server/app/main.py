@@ -15,7 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from . import auth as authmod
 from . import store as storemod
@@ -42,7 +42,7 @@ for _name in ("uvicorn.access", "uvicorn.error"):
 SIMULATE = os.environ.get("SIMULATE", "1") == "1"
 store = storemod.from_env(SIMULATE)
 system = System(simulate=SIMULATE, store=store)
-auth, _warnings = authmod.from_env(demo=SIMULATE)
+auth, _warnings = authmod.from_env(demo=SIMULATE, store=store)
 for _w in _warnings:
     log.warning(_w)
 if SIMULATE:
@@ -207,6 +207,15 @@ class LoginIn(BaseModel):
     password: str
 
 
+class RegisterIn(BaseModel):
+    user: str = Field(max_length=64)
+    password: str = Field(max_length=256)
+    name: str = Field(max_length=120)
+    role: str
+    scope: str = ""
+    code: str = Field("", max_length=128)
+
+
 class OtpIn(BaseModel):
     phone: str
 
@@ -227,7 +236,36 @@ def auth_config():
     # The default demo password is shown on the sign-in screens; one you chose is not.
     shown = auth.demo and authmod.DEMO_PASSWORD == "demo"
     return {"demo": auth.demo, "demo_password": authmod.DEMO_PASSWORD if shown else None,
-            "sms_signin": auth.demo or auth.send_sms is not None}
+            "sms_signin": auth.demo or auth.send_sms is not None,
+            "signup": auth.signup_mode, "places": _places() if auth.signup_mode != "off" else None}
+
+
+def _places() -> dict:
+    """What a new staff account can belong to: the choices on the sign-up form."""
+    return {
+        "hospital": [{"id": h.id, "name": h.name} for h in system.hospitals.values()],
+        "crew": [{"id": a.id, "name": f"{a.vehicle_no} ({a.type})"} for a in system.ambulances.values()],
+        "police": [{"id": j, "name": jn.name or j} for j, jn in system.net.junctions.items() if jn.police_post],
+    }
+
+
+def _client(request: Request) -> str:
+    # Behind Render's proxy the caller is the last address it added.
+    fwd = request.headers.get("x-forwarded-for", "")
+    return fwd.split(",")[-1].strip() if fwd else (request.client.host if request.client else "")
+
+
+@app.post("/api/auth/register")
+def register(body: RegisterIn, request: Request):
+    """Create a staff account and sign it in. Needs the sign-up code when SIGNUP_CODE is set."""
+    role_ = body.role.strip()
+    scope = "" if role_ == "dispatcher" else body.scope.strip()
+    if role_ in ("hospital", "crew", "police") and scope not in {p["id"] for p in _places()[role_]}:
+        raise HTTPException(400, f"choose which {'ambulance' if role_ == 'crew' else role_} you work at")
+    try:
+        return _signed(*auth.register(body.user, body.password, role_, scope, body.name, body.code, _client(request)))
+    except AuthError as exc:
+        raise HTTPException(exc.status, str(exc))
 
 
 @app.post("/api/auth/login")

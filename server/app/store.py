@@ -70,6 +70,13 @@ SCHEMA = [
         slot INTEGER NOT NULL,
         kmph DOUBLE PRECISION NOT NULL,
         PRIMARY KEY (segment, weekday, slot))""",
+    """CREATE TABLE IF NOT EXISTS accounts (
+        username TEXT PRIMARY KEY,
+        role TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        name TEXT NOT NULL,
+        hash TEXT NOT NULL,
+        created DOUBLE PRECISION NOT NULL)""",
     """CREATE TABLE IF NOT EXISTS meta (
         k TEXT PRIMARY KEY,
         v TEXT NOT NULL)""",
@@ -267,6 +274,20 @@ class Store:
 
     def ambulances(self) -> dict[str, tuple]:
         return {r[0]: r[1:] for r in self._all("SELECT id, lat, lng, heading, status, last_update FROM ambulances")}
+
+    # ---- staff accounts (password hashes only) -------------------------------------------
+    def save_account(self, user: str, acc: dict, t: float) -> None:
+        self._exec("INSERT INTO accounts (username, role, scope, name, hash, created) VALUES (?, ?, ?, ?, ?, ?) "
+                   "ON CONFLICT (username) DO UPDATE SET role = excluded.role, scope = excluded.scope, "
+                   "name = excluded.name, hash = excluded.hash",
+                   (user, acc["role"], acc["scope"], acc["name"], acc["hash"], t))
+
+    def delete_account(self, user: str) -> None:
+        self._exec("DELETE FROM accounts WHERE username = ?", (user,))
+
+    def accounts(self) -> dict[str, dict]:
+        return {r[0]: {"role": r[1], "scope": r[2], "name": r[3], "hash": r[4], "demo": False}
+                for r in self._all("SELECT username, role, scope, name, hash FROM accounts")}
 
     # ---- small values -------------------------------------------------------------------
     def set_meta(self, k: str, v) -> None:

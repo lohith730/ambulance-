@@ -46,6 +46,12 @@ LOCK_S = 300
 # Password of the demo accounts (simulated city only). Set DEMO_PASSWORD on a public test site.
 DEMO_PASSWORD = os.environ.get("DEMO_PASSWORD", "") or "demo"
 
+# Self-service staff accounts. With SIGNUP_CODE set, new accounts need that code (give it to
+# your staff). Without it, sign-up is open on the simulated demo city and off on a real one.
+SIGNUP_CODE = os.environ.get("SIGNUP_CODE", "")
+SIGNUP_TRIES_PER_HOUR = 10  # per address, right or wrong: the sign-up code cannot be guessed
+USER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{2,31}$")
+
 DEFAULT_ACCOUNTS = Path(__file__).resolve().parents[1] / "data" / "accounts.json"
 
 
@@ -106,6 +112,9 @@ class Auth:
     otps: dict[str, dict] = field(default_factory=dict)
     otp_sent: dict[str, list[float]] = field(default_factory=dict)
     fails: dict[str, list[float]] = field(default_factory=dict)
+    signups: dict[str, list[float]] = field(default_factory=dict)
+    store: object = None                  # database: accounts survive a restart of the server
+    signup_code: str = ""
     now = staticmethod(time.time)
 
     # ---- tokens ---------------------------------------------------------------
@@ -137,6 +146,8 @@ class Auth:
     def load(self) -> None:
         if self.accounts_file and self.accounts_file.exists():
             self.accounts = json.loads(self.accounts_file.read_text())
+        if self.store is not None:
+            self.accounts.update(self.store.accounts())
 
     def save(self) -> None:
         if not self.accounts_file:
@@ -156,7 +167,49 @@ class Auth:
         self.accounts[user] = {"hash": hash_password(password), "role": role, "scope": scope,
                                "name": name or user, "demo": not persist}
         if persist:
+            if self.store is not None:
+                self.store.save_account(user, self.accounts[user], self.now())
             self.save()
+
+    # ---- self-service sign-up ------------------------------------------------------------
+    @property
+    def signup_mode(self) -> str:
+        """code: needs the sign-up code; open: anyone (demo city only); off."""
+        if self.signup_code:
+            return "code"
+        return "open" if self.demo else "off"
+
+    def register(self, user: str, password: str, role: str, scope: str, name: str,
+                 code: str = "", source: str = "") -> tuple[str, Session]:
+        mode = self.signup_mode
+        if mode == "off":
+            raise AuthError(403, "new accounts are made by the organiser on this server")
+        now = self.now()
+        if len(self.signups) > 10_000:
+            self.signups = {k: v for k, v in self.signups.items() if v and now - v[-1] < 3600}
+        recent = [t for t in self.signups.get(source, []) if now - t < 3600]
+        if len(recent) >= SIGNUP_TRIES_PER_HOUR:
+            raise AuthError(429, "too many tries from this network; try again in an hour")
+        self.signups[source] = recent + [now]
+        if mode == "code" and not hmac.compare_digest(code.strip().encode(), self.signup_code.encode()):
+            raise AuthError(403, "the sign-up code is not right; ask the organiser for it")
+        user = user.strip().lower()
+        name = " ".join(name.split())
+        if not USER_RE.match(user):
+            raise AuthError(400, "user name: 3 to 32 letters, digits, dots, dashes or underscores")
+        if user in self.accounts:
+            raise AuthError(409, "that user name is taken; choose another")
+        if role not in STAFF_ROLES:
+            raise AuthError(400, "choose a role")
+        if len(password) < 8 or len(password) > 128:
+            raise AuthError(400, "the password needs at least 8 characters")
+        if password.lower() == user or password.lower() in ("password", "12345678", "demo1234"):
+            raise AuthError(400, "choose a password that is harder to guess")
+        if not 2 <= len(name) <= 60:
+            raise AuthError(400, "enter your name")
+        self.add_account(user, password, role, scope, name)
+        s = Session(role, scope, name)
+        return self.issue(s), s
 
     def seed_demo(self, hospitals, ambulances, police_posts) -> list[str]:
         """Demo accounts for the simulated city, all with the password 'demo'. Never used with
@@ -237,7 +290,7 @@ class Auth:
         return self.issue(s), s
 
 
-def from_env(demo: bool) -> tuple[Auth, list[str]]:
+def from_env(demo: bool, store=None) -> tuple[Auth, list[str]]:
     """Build the server's Auth from the environment. Returns it with warnings to log."""
     warnings = []
     secret = os.environ.get("AUTH_SECRET", "")
@@ -247,7 +300,7 @@ def from_env(demo: bool) -> tuple[Auth, list[str]]:
         warnings.append("AUTH_SECRET not set: using a random one, so sign-ins end when the server restarts")
         secret = secrets.token_hex(32)
     path = Path(os.environ.get("ACCOUNTS_FILE", str(DEFAULT_ACCOUNTS)))
-    a = Auth(secret.encode(), path, demo=demo)
+    a = Auth(secret.encode(), path, demo=demo, store=store, signup_code=SIGNUP_CODE)
     a.load()
     return a, warnings
 
