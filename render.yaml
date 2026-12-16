@@ -34,7 +34,7 @@ services:
         sync: false
       - key: TOMTOM_API_KEY    # from developer.tomtom.com (free plan)
         sync: false
-      - key: CORS_ORIGINS      # your Vercel address, e.g. https://smart-ambulance.vercel.app
+      - key: CORS_ORIGINS      # optional: the exact Vercel address (https://..., no / at the end), or https://*.vercel.app; empty allows any
         sync: false
       - key: DATABASE_URL      # optional: Supabase "Session pooler" string; without it trips are lost on restart
         sync: false

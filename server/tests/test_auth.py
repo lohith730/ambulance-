@@ -336,3 +336,14 @@ def test_sos_from_outside_the_test_area_says_so(c):
     r = c.post("/api/sos", json={"lat": 28.6139, "lng": 77.2090}, headers=me)  # New Delhi
     assert r.status_code == 422 and "outside the test area" in r.json()["detail"]
     assert c.post("/api/sos", json={}, headers=me).status_code == 400  # no place at all
+
+
+def test_cors_wildcard_matches_one_host_label_only():
+    import re
+
+    from app.main import _cors_regex
+    r = _cors_regex(["https://*.vercel.app", "https://exact.example"])
+    assert re.match(r, "https://server-mu-two-90.vercel.app")
+    assert not re.match(r, "https://x.vercel.app.evil.com")
+    assert not re.match(r, "https://evil.com/.vercel.app")
+    assert _cors_regex(["*"]) is None and _cors_regex(["https://a.com"]) is None

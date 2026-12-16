@@ -202,6 +202,11 @@ function signInBox(patientPage, done) {
     } catch (e) {
       const waited = (Date.now() - started) / 1000;
       status.hidden = false;
+      if (e.refused) {  // waiting will not help: a setting must change
+        status.replaceChildren(icon("circle-alert", 18), h("div", {}, h("b", {}, "The server refuses this site"), h("div", {}, REFUSED())));
+        setTimeout(check, 15000);
+        return;
+      }
       status.replaceChildren(h("span", { class: "spin", "aria-hidden": "true" }),
         h("div", {}, h("b", {}, waited < 90 ? "Waking the server" : "The server is not answering"),
           h("div", {}, waited < 90 ? "The free server sleeps when nobody uses it. This takes up to a minute; you can fill in the form meanwhile."
@@ -227,6 +232,20 @@ function showWho() {
     h("a", { href: "#", onclick: (ev) => { ev.preventDefault(); dropSession(); location.reload(); } }, icon("log-out", 15), "Sign out")));
 }
 
+// When a request fails, tell "server asleep or down" apart from "server up, but it refuses this
+// web address" (its CORS_ORIGINS setting). A no-cors request succeeds in the second case only.
+let refusedCheck = null;
+function serverRefusesThisSite() {
+  if (!refusedCheck) {
+    refusedCheck = fetch(API + "/api/auth/config", { mode: "no-cors", cache: "no-store" })
+      .then(() => true, () => false);
+    setTimeout(() => { refusedCheck = null; }, 15000);  // ask again later: the setting may change
+  }
+  return refusedCheck;
+}
+const REFUSED = () => `The server is running but refuses requests from this site, ${location.origin}. ` +
+  `Whoever runs it must add this address to CORS_ORIGINS in the server settings (on Render: Environment), or clear that setting.`;
+
 async function rawApi(path, body, method, token, timeoutMs = 30000) {
   const opts = { method: method || (body === undefined ? "GET" : "POST"), headers: {} };
   if (window.AbortSignal && AbortSignal.timeout) opts.signal = AbortSignal.timeout(timeoutMs);
@@ -239,9 +258,13 @@ async function rawApi(path, body, method, token, timeoutMs = 30000) {
   try {
     r = await fetch(API + path, opts);
   } catch {  // offline, server asleep or down, or blocked: never show the browser's "Failed to fetch"
-    const e = new Error(navigator.onLine === false ? "You are offline. Check your internet and try again."
+    const offline = navigator.onLine === false;
+    const refused = !offline && await serverRefusesThisSite();
+    const e = new Error(offline ? "You are offline. Check your internet and try again."
+      : refused ? REFUSED()
       : "Cannot reach the server. If it was asleep it wakes in about a minute; try again then.");
     e.status = 0;
+    e.refused = refused;
     throw e;
   }
   const data = await r.json().catch(() => ({}));
