@@ -60,6 +60,23 @@ class _PatientScreenState extends State<PatientScreen> {
       pos = (f.lat, f.lng);
       error = null;
     });
+    _prepare();
+  }
+
+  /// Start loading the roads, hospitals and demo ambulances for this place on the server, so they
+  /// are ready (or nearly) when the countdown ends. Anywhere in India works.
+  Future<bool> _prepare() async {
+    final p = pos;
+    if (p == null) return true;
+    try {
+      await AppScope.of(context).netFor(p, prepare: true);
+      return true;
+    } on ApiException catch (e) {
+      if (mounted) setState(() => error = e.message);  // outside India, no roads there, or map service busy
+      return false;
+    } catch (_) {
+      return true;  // no internet: the SOS step below offers the SMS
+    }
   }
 
   void _press() {
@@ -91,6 +108,8 @@ class _PatientScreenState extends State<PatientScreen> {
 
   Future<void> _send() async {
     final s = AppScope.of(context);
+    if (pos != null && !family && !await _prepare()) return;
+    if (!mounted) return;
     final body = <String, dynamic>{
       'profile_id': s.settings.profileId,
       'language': s.lang,
@@ -100,7 +119,7 @@ class _PatientScreenState extends State<PatientScreen> {
       if (pos != null && !family) 'lng': pos!.$2,
     };
     try {
-      final r = await s.api.post('/api/sos', body) as Map<String, dynamic>;
+      final r = await s.api.post('/api/sos', body, Api.slow) as Map<String, dynamic>;
       s.settings.setTrip(r['id'] as String, r['code'] as String);
       if (mounted) setState(() {});
       if (mounted) await openUri(context, 'tel:108');
@@ -127,6 +146,7 @@ class _PatientScreenState extends State<PatientScreen> {
       return Center(
         child: Column(mainAxisSize: MainAxisSize.min, children: [
           Text('${s.t('sending')} $countdown…', style: const TextStyle(fontSize: 26)),
+          if (s.netLoading) Padding(padding: const EdgeInsets.only(top: 12), child: _AreaStatus(s)),
           const SizedBox(height: 24),
           FilledButton(
             style: FilledButton.styleFrom(backgroundColor: Colors.red, padding: const EdgeInsets.symmetric(horizontal: 48, vertical: 20)),
@@ -194,19 +214,39 @@ class _PatientScreenState extends State<PatientScreen> {
         Expanded(child: Text(pos == null ? s.t('setLocation') : '${pos!.$1.toStringAsFixed(5)}, ${pos!.$2.toStringAsFixed(5)}')),
         TextButton.icon(onPressed: _useGps, icon: const Icon(Icons.my_location), label: Text(s.t('useGps'))),
       ]),
+      if (s.netLoading || s.netAreaName != null) Padding(padding: const EdgeInsets.only(bottom: 8), child: _AreaStatus(s)),
       if (net != null)
         Card(
           clipBehavior: Clip.antiAlias,
           child: CityMap(
             net: net,
             markers: [if (pos != null) MapMarker(MarkerKind.patient, pos!, 'You')],
-            onTap: (p) => setState(() => pos = p),
+            onTap: (p) {
+              setState(() => pos = p);
+              _prepare();
+            },
           ),
         )
       else
         Text(s.netError ?? 'Loading map…'),
     ]);
   }
+}
+
+/// "Loading the roads around you…" while the server loads a new place, then its name.
+class _AreaStatus extends StatelessWidget {
+  const _AreaStatus(this.s);
+  final AppState s;
+  @override
+  Widget build(BuildContext context) => Row(mainAxisSize: MainAxisSize.min, children: [
+        s.netLoading
+            ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+            : const Icon(Icons.place, size: 18, color: Colors.black54),
+        const SizedBox(width: 8),
+        Flexible(
+            child: Text(s.netLoading ? s.t('loadingArea') : '${s.t('areaLoaded')}: ${s.netAreaName}',
+                key: const Key('areaStatus'), style: const TextStyle(color: Colors.black54))),
+      ]);
 }
 
 /// What the patient and family see: the ambulance on the map with its arrival time.
@@ -246,6 +286,8 @@ class _TripViewState extends State<TripView> {
         trip = t;
         specialty = t['specialty'] as String? ?? specialty;
       });
+      // A trip in a place loaded on demand: show that place's roads.
+      AppScope.of(context).netFor(latLngOf(t['patient_pos'])).catchError((_) {});
     } else if (m['type'] == 'ended') {
       ch?.close();
       setState(() => ended = true);
@@ -305,7 +347,8 @@ class _TripViewState extends State<TripView> {
         ListTile(contentPadding: EdgeInsets.zero, title: Text('${s.t('vehicle')}: ${amb['vehicle_no']}'),
             subtitle: Text('${s.t('lastUpdate')}: $age ${s.t('secondsAgo')}${(age ?? 0) > 15 ? ' ⚠️' : ''}')),
         Wrap(spacing: 8, children: [
-          FilledButton.icon(onPressed: () => openUri(context, 'tel:${amb['crew_phone']}'), icon: const Icon(Icons.call), label: Text(s.t('callCrew'))),
+          if ((amb['crew_phone'] as String? ?? '').isNotEmpty)
+            FilledButton.icon(onPressed: () => openUri(context, 'tel:${amb['crew_phone']}'), icon: const Icon(Icons.call), label: Text(s.t('callCrew'))),
           OutlinedButton(onPressed: () => openUri(context, 'tel:108'), child: Text(s.t('call108'))),
         ]),
       ],

@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -63,6 +65,57 @@ class AppState extends ChangeNotifier {
   RoadNet? net;
   String? netError;
 
+  /// Which area [net] shows: '' is the server's first map; 'R1' and so on are places anywhere in
+  /// India that the server loaded on demand.
+  String netArea = '';
+
+  /// Set while the server loads a new place (the first SOS from it takes up to a minute).
+  bool netLoading = false;
+  String? netAreaName;
+  LatLng? _checkedAt;
+  Future<void>? _netJob;
+
+  static bool _inBox(List b, LatLng p) =>
+      p.$1 >= (b[0] as num) && p.$1 <= (b[2] as num) && p.$2 >= (b[1] as num) && p.$2 <= (b[3] as num);
+
+  static double _metres(LatLng a, LatLng b) {
+    final k = math.pi / 180, x = (b.$2 - a.$2) * k * math.cos((a.$1 + b.$1) / 2 * k), y = (b.$1 - a.$1) * k;
+    return math.sqrt(x * x + y * y) * 6371000;
+  }
+
+  /// Show the roads of the place around [p]. With [prepare], a place the server does not have
+  /// yet is loaded there first (patient SOS); otherwise only places it already has are shown.
+  /// Cheap to call often: nothing happens until the phone moves 500 m.
+  Future<void> netFor(LatLng p, {bool prepare = false}) {
+    if (_netJob != null) return _netJob!;
+    if (!prepare && _checkedAt != null && _metres(_checkedAt!, p) < 500) return Future.value();
+    return _netJob = _netFor(p, prepare).whenComplete(() => _netJob = null);
+  }
+
+  Future<void> _netFor(LatLng p, bool prepare) async {
+    final list = ((await api.get('/api/areas') as Map<String, dynamic>)['areas'] as List).cast<Map<String, dynamic>>();
+    var hit = list.where((a) => _inBox(a['bbox'] as List, p)).firstOrNull;
+    if (hit == null && prepare) {
+      netLoading = true;
+      notifyListeners();
+      try {
+        final r = await api.post('/api/areas/prepare', {'lat': p.$1, 'lng': p.$2}, Api.slow) as Map<String, dynamic>;
+        hit = r['area'] as Map<String, dynamic>?;
+      } finally {
+        netLoading = false;
+        notifyListeners();
+      }
+    }
+    _checkedAt = p;
+    final want = (hit?['id'] as String?) ?? '';
+    if (want == netArea && net != null) return;
+    net = RoadNet.fromJson(await api.get(want.isEmpty ? '/api/network' : '/api/network?area=${Uri.encodeQueryComponent(want)}')
+        as Map<String, dynamic>);
+    netArea = want;
+    netAreaName = hit?['name'] as String?;
+    notifyListeners();
+  }
+
   String get lang => settings.language;
   String t(String key) => tr(lang, key);
 
@@ -77,6 +130,8 @@ class AppState extends ChangeNotifier {
     store.save(sessions);
     api = _makeApi();
     net = null;
+    netArea = '';
+    _checkedAt = null;
     loadNetwork();
     notifyListeners();
   }

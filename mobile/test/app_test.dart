@@ -22,17 +22,38 @@ final network = {
   ],
 };
 
+/// A place loaded on demand (Delhi), as the server describes it.
+final delhiArea = {'id': 'R1', 'name': 'Connaught Place', 'center': [28.63, 77.21], 'bbox': [28.6, 77.18, 28.66, 77.24]};
+final delhiNetwork = {
+  'name': 'Connaught Place',
+  'area': 'R1',
+  'segments': [
+    {'id': 'R1.a>R1.b', 'free_flow': 50, 'main': true, 'points': [[28.63, 77.20], [28.63, 77.22]]},
+    {'id': 'R1.b>R1.c', 'free_flow': 30, 'main': false, 'points': [[28.63, 77.22], [28.62, 77.22]]},
+  ],
+};
+
 /// A fake central server that records what the app sends. Only [token] is accepted as signed in.
 class FakeServer {
   final requests = <http.Request>[];
   String token = 'tok-patient';
+
+  /// Places the server has loaded; prepare adds Delhi.
+  final areas = <Map<String, dynamic>>[];
+  String? ambulanceArea;
   MockClient get client => MockClient((r) async {
         requests.add(r);
         Object? body;
         final signedIn = r.headers['Authorization'] == 'Bearer $token';
         switch (r.url.path) {
           case '/api/network':
-            body = network;
+            body = r.url.queryParameters['area'] == 'R1' ? delhiNetwork : network;
+          case '/api/areas':
+            body = {'auto': true, 'areas': areas, 'base': 'Simulated grid'};
+          case '/api/areas/prepare':
+            if (!signedIn) return http.Response('{"detail":"not signed in"}', 401);
+            if (areas.isEmpty) areas.add(delhiArea);
+            body = {'area': delhiArea};
           case '/api/auth/config':
             body = {'demo': true, 'demo_password': 'demo', 'sms_signin': true};
           case '/api/auth/otp':
@@ -55,7 +76,8 @@ class FakeServer {
             if (!signedIn) return http.Response('{"detail":"not signed in"}', 401);
             body = {'id': 'E1', 'code': 'abc', 'call': '108', 'sms_fallback': 'SOS P1 17.43,78.44'};
           case '/api/ambulances':
-            body = [{'id': 'A2', 'vehicle_no': 'TS09 EM 1082', 'type': 'ALS', 'status': 'free'}];
+            body = [{'id': 'A2', 'vehicle_no': 'TS09 EM 1082', 'type': 'ALS', 'status': 'free',
+              'pos': ambulanceArea == 'R1' ? [28.63, 77.21] : [17.43, 78.44]}];
           case '/api/ambulances/A2/trip':
             body = null;
           default:
@@ -66,11 +88,13 @@ class FakeServer {
   List<http.Request> to(String path) => requests.where((r) => r.url.path == path).toList();
 }
 
-Future<FakeServer> pumpApp(WidgetTester tester, Role role, {Map<String, Session> sessions = const {}}) async {
+Future<FakeServer> pumpApp(WidgetTester tester, Role role,
+    {Map<String, Session> sessions = const {}, void Function(FakeServer)? setup}) async {
   SharedPreferences.setMockInitialValues({});
   FlutterSecureStorage.setMockInitialValues(
       {if (sessions.isNotEmpty) 'sessions': jsonEncode({for (final e in sessions.entries) e.key: e.value.toJson()})});
   final server = FakeServer();
+  setup?.call(server);
   Api.clientFactory = () => server.client;
   final settings = await Settings.load();
   await tester.pumpWidget(SmartAmbulanceApp(settings: settings, role: role));
@@ -201,6 +225,36 @@ void main() {
     expect(find.text('Ambulance: TS09 EM 1082 (ALS)'), findsOneWidget);
     expect(server.to('/api/ambulances/A2/trip'), isNotEmpty);
     await tester.pumpWidget(const SizedBox()); // stop polling and the socket
+  });
+
+  testWidgets('a patient in a new place: its roads load first, then the SOS goes with the location', (tester) async {
+    final server = await pumpPatient(tester);
+    await tester.ensureVisible(find.byType(CityMap));
+    await tester.tapAt(tester.getTopLeft(find.byType(CityMap)) + const Offset(60, 40));  // a place the server has no area for yet
+    await tester.pumpAndSettle();
+    expect(server.to('/api/areas/prepare'), hasLength(1));
+    expect(server.requests.where((r) => r.url.queryParameters['area'] == 'R1'), hasLength(1));
+    expect(find.text('Roads and demo ambulances loaded for: Connaught Place'), findsOneWidget);
+    await tester.ensureVisible(find.byKey(const Key('sos')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('sos')));
+    for (var i = 0; i < 6; i++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
+    await tester.pumpAndSettle(const Duration(milliseconds: 100));
+    final body = jsonDecode(server.to('/api/sos').single.body) as Map<String, dynamic>;
+    expect(body['lat'], isA<num>());
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('the crew app shows the roads of the place its ambulance is in', (tester) async {
+    final server = await pumpApp(tester, Role.crew,
+        sessions: {'crew': const Session(role: 'crew', scope: 'A2', name: 'Crew', token: 'tok-patient')},
+        setup: (s) => s..ambulanceArea = 'R1'..areas.add(delhiArea));
+    await tester.pumpAndSettle();
+    expect(server.requests.where((r) => r.url.queryParameters['area'] == 'R1'), hasLength(1));
+    expect(server.to('/api/areas/prepare'), isEmpty);  // only the patient's SOS loads new places
+    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets('the driver app gets an anonymous id without asking anything', (tester) async {
