@@ -70,10 +70,19 @@ app = FastAPI(title="Smart Ambulance System", lifespan=lifespan)
 # The phone apps' web build is served from another origin during development.
 # Which web addresses may call the API: CORS_ORIGINS, comma-separated (blank means any).
 # Sign-in uses a token header, not cookies, so "any" exposes nothing a token does not already allow.
+# An entry may have one * for a part of the host name, e.g. https://*.vercel.app for Vercel's
+# preview addresses.
 CORS = [o.strip().rstrip("/") for o in (os.environ.get("CORS_ORIGINS") or "*").split(",") if o.strip()] or ["*"]
+
+
+def _cors_regex(origins: list[str]) -> str | None:
+    pats = [re.escape(o).replace(r"\*", "[a-z0-9-]+") for o in origins if "*" in o and o != "*"]
+    return "^(" + "|".join(pats) + ")$" if pats else None
+
+
 app.add_middleware(GZipMiddleware, minimum_size=1000)  # /api/state carries thousands of roads: about 8x smaller
-app.add_middleware(CORSMiddleware, allow_origins=CORS,
-                   allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(CORSMiddleware, allow_origins=[o for o in CORS if "*" not in o or o == "*"],
+                   allow_origin_regex=_cors_regex(CORS), allow_methods=["*"], allow_headers=["*"])
 
 
 # ------------------------------------------------------------ sign-in rules

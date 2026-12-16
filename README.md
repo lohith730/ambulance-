@@ -74,7 +74,10 @@ the root directory as it is (`vercel.json` sets the rest), and add the environme
 example `https://smart-ambulance.vercel.app/dispatcher.html`.
 
 **4. Lock the server to your screens (optional).** Back in Render, set `CORS_ORIGINS` to the
-Vercel address, for example `https://smart-ambulance.vercel.app`.
+exact address your Vercel site opens at: copy it from the browser's address bar, with `https://`
+and no `/` at the end, for example `https://server-mu-two-90.vercel.app`. Separate several with
+commas. `https://*.vercel.app` also allows Vercel's preview addresses. A wrong address blocks the
+site completely: the screens then say "The server refuses this site". To undo it, delete the setting.
 
 **What testers do:** open the Vercel address.
 - **Patient app:** any 10-digit number. The sign-in code is shown on screen, because no SMS is sent.
