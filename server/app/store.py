@@ -118,7 +118,7 @@ class Store:
 
     # ---- PostgreSQL / Supabase ---------------------------------------------------------
     def _pg_connect(self):
-        url = self.url
+        url = fix_password(self.url)
         if "supabase." in url and "sslmode=" not in url:
             url += ("&" if "?" in url else "?") + "sslmode=require"
         # prepare_threshold=None: Supabase's transaction pooler (port 6543) cannot keep prepared
@@ -277,6 +277,34 @@ class Store:
         return json.loads(r[0][0]) if r else default
 
 
+def fix_password(url: str) -> str:
+    """Let a password contain symbols such as @ : / # %. In a URL they must be percent-encoded;
+    people paste them as they are. The host comes after the LAST @, so split there and encode the
+    user name and password. An already-encoded password stays the same."""
+    from urllib.parse import quote, unquote
+    scheme, sep, rest = url.partition("://")
+    if not sep or "@" not in rest:
+        return url
+    userinfo, _, hostpart = rest.rpartition("@")
+    user, colon, password = userinfo.partition(":")
+    enc = lambda x: quote(unquote(x), safe="")
+    return f"{scheme}://{enc(user)}{colon}{enc(password)}@{hostpart}"
+
+
+def hide_password(text: str, url: str) -> str:
+    """An error message with the password, or any piece of it, replaced by ***."""
+    from urllib.parse import unquote
+    userinfo = url.partition("://")[2].rpartition("@")[0]
+    password = userinfo.partition(":")[2]
+    for secret in {password, unquote(password)}:
+        if secret:
+            text = text.replace(secret, "***")
+            for piece in secret.split("@"):  # a host misread from inside the password
+                if len(piece) >= 3:
+                    text = text.replace(piece, "***")
+    return text
+
+
 def from_env(simulate: bool) -> Store | None:
     """Real use keeps a database by default. The simulated demo starts fresh each time unless
     DATABASE_URL is set."""
@@ -285,4 +313,9 @@ def from_env(simulate: bool) -> Store | None:
         if simulate:
             return None
         url = "sqlite:///data/ambulance.db"
-    return Store(url)
+    try:
+        return Store(url)
+    except Exception as exc:
+        # Say what is wrong without printing the password into the server log.
+        raise SystemExit(f"DATABASE_URL could not be used: {hide_password(str(exc), url)}. "
+                         "Check the address and password (Supabase: use the Session pooler string).") from None
