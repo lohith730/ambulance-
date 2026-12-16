@@ -277,3 +277,55 @@ def test_state_is_compressed_and_can_leave_out_traffic(c):
     assert full.headers.get("content-encoding") == "gzip" and full.json()["traffic"]
     light = c.get("/api/state?traffic=0", headers=d).json()
     assert light["traffic"] == {} and "hospitals" in light
+
+
+def test_signup_rules():
+    a, _ = make_auth(demo=True)
+    assert a.signup_mode == "open"
+    with pytest.raises(AuthError, match="user name"):
+        a.register("A", "long-enough-pw", "dispatcher", "", "Asha")
+    with pytest.raises(AuthError, match="8 characters"):
+        a.register("asha", "short", "dispatcher", "", "Asha")
+    with pytest.raises(AuthError, match="harder"):
+        a.register("asha", "password", "dispatcher", "", "Asha")
+    token, s = a.register("Asha.R", "long-enough-pw", "dispatcher", "", "  Asha   R ")
+    assert s.name == "Asha R" and a.verify(token).role == "dispatcher"
+    with pytest.raises(AuthError, match="taken"):
+        a.register("asha.r", "long-enough-pw", "dispatcher", "", "Asha")
+    assert a.login("asha.r", "long-enough-pw")[1].role == "dispatcher"
+    for i in range(10):  # right or wrong, every try counts
+        try:
+            a.register(f"user{i}", "x" if i % 2 else "long-enough-pw", "dispatcher", "", "Someone", source="1.2.3.4")
+        except AuthError:
+            pass
+    with pytest.raises(AuthError) as e:
+        a.register("user99", "long-enough-pw", "dispatcher", "", "Someone", source="1.2.3.4")
+    assert e.value.status == 429
+
+
+def test_signup_needs_the_code_when_one_is_set():
+    real, _ = make_auth(demo=False)
+    assert real.signup_mode == "off"
+    with pytest.raises(AuthError) as e:
+        real.register("asha", "long-enough-pw", "dispatcher", "", "Asha")
+    assert e.value.status == 403
+    real.signup_code = "ward-7-2026"
+    with pytest.raises(AuthError, match="sign-up code"):
+        real.register("asha", "long-enough-pw", "dispatcher", "", "Asha", code="nope")
+    assert real.register("asha", "long-enough-pw", "dispatcher", "", "Asha", code=" ward-7-2026 ")[1].role == "dispatcher"
+
+
+def test_register_endpoint(c, monkeypatch, tmp_path):
+    monkeypatch.setattr(main.auth, "accounts_file", tmp_path / "accounts.json")
+    monkeypatch.setattr(main.auth, "store", None)
+    cfg = c.get("/api/auth/config").json()
+    assert cfg["signup"] == "open" and cfg["places"]["hospital"]
+    hid = cfg["places"]["hospital"][0]["id"]
+    bad = c.post("/api/auth/register", json={"user": "nurse.k", "password": "long-enough-pw", "name": "K", "role": "hospital", "scope": "nowhere"})
+    assert bad.status_code == 400
+    r = c.post("/api/auth/register", json={"user": "nurse.k", "password": "long-enough-pw", "name": "Nurse K", "role": "hospital", "scope": hid})
+    assert r.status_code == 200, r.text
+    me = {"Authorization": f"Bearer {r.json()['token']}"}
+    assert c.get("/api/auth/me", headers=me).json() == {"role": "hospital", "scope": hid, "name": "Nurse K"}
+    assert c.post("/api/auth/login", json={"user": "nurse.k", "password": "long-enough-pw"}).status_code == 200
+    main.auth.accounts.pop("nurse.k", None)

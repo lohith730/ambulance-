@@ -26,6 +26,8 @@ services:
         generateValue: true
       - key: DEMO_PASSWORD     # choose one: anyone with the link can otherwise sign in as "demo"
         sync: false
+      - key: SIGNUP_CODE       # optional: new staff accounts then need this code
+        sync: false
       - key: TOMTOM_API_KEY    # from developer.tomtom.com (free plan)
         sync: false
       - key: CORS_ORIGINS      # your Vercel address, e.g. https://smart-ambulance.vercel.app

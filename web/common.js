@@ -45,53 +45,178 @@ async function doSignIn() {
     saveSession(await rawApi("/api/auth/driver", {}));
     return;
   }
-  const cfg = await rawApi("/api/auth/config").catch(() => ({}));
-  const patientPage = PAGE.roles.includes("patient");
   return new Promise((resolve) => {
-    const err = h("p", { class: "signin-err" });
-    const box = h("div", { class: "card signin" });
-    const veil = h("div", { class: "signin-veil" }, box);
-    const done = (x) => { saveSession(x); veil.remove(); resolve(); };
-    const fail = (e) => { err.textContent = e.message; };
-    if (patientPage) {
-      const phone = h("input", { type: "tel", placeholder: "Mobile number", autocomplete: "tel" });
-      const code = h("input", { inputmode: "numeric", placeholder: "6-digit code", autocomplete: "one-time-code" });
-      const hint = h("p", { class: "muted" });
-      const step2 = h("div", { hidden: true }, h("label", {}, "Code ", code),
-        h("button", { class: "primary", onclick: () => rawApi("/api/auth/otp/verify", { phone: phone.value, code: code.value }).then(done, fail) }, "Sign in"));
-      box.append(h("h2", {}, "Sign in with your phone"),
-        h("label", {}, "Mobile ", phone),
-        h("button", { onclick: async () => {
-          try {
-            const r = await rawApi("/api/auth/otp", { phone: phone.value });
-            step2.hidden = false; err.textContent = "";
-            hint.textContent = r.demo_code ? `Demo: no SMS is sent. Your code is ${r.demo_code}.` : "We sent a code by SMS.";
-            code.focus();
-          } catch (e) { fail(e); }
-        } }, "Send code"),
-        step2, hint, err,
-        cfg.demo ? h("p", { class: "muted" }, "Demo profiles: Ravi Kumar 98480 00001 (his contact: 98480 00002), Fatima Begum 98480 00011.") : null);
-      if (!cfg.sms_signin) err.textContent = "Phone sign-in is not set up on this server. In an emergency call 108.";
-    } else {
-      const user = h("input", { autocomplete: "username", placeholder: "User name" });
-      const pw = h("input", { type: "password", autocomplete: "current-password", placeholder: "Password" });
-      const go = () => rawApi("/api/auth/login", { user: user.value, password: pw.value }).then((x) => {
-        if (!PAGE.roles.includes(x.role)) return fail(new Error(`This screen is for ${PAGE.roles.join(" or ")} accounts.`));
-        done(x);
-      }, fail);
-      pw.addEventListener("keydown", (ev) => { if (ev.key === "Enter") go(); });
-      box.append(h("h2", {}, "Sign in to continue"), h("label", {}, "User ", user), h("label", {}, "Password ", pw),
-        h("button", { class: "primary", onclick: go }, "Sign in"), err,
-        cfg.demo ? h("p", { class: "muted" }, demoHint(cfg)) : null);
-    }
-    document.body.append(veil);
-    box.querySelector("input").focus();
+    const ui = signInBox(PAGE.roles.includes("patient"), (x) => { saveSession(x); ui.veil.remove(); resolve(); });
+    document.body.append(ui.veil);
+    ui.veil.querySelector("input:not([hidden])")?.focus();
   });
+}
+
+const ROLE_NAMES = { dispatcher: "Dispatcher", hospital: "Hospital staff", crew: "Ambulance crew", police: "Traffic police" };
+const PLACE_NAMES = { hospital: "Hospital", crew: "Ambulance", police: "Police post" };
+
+// A labelled field. Inputs use 16 px text so phones do not zoom in on focus.
+function field(label, input, hint) {
+  return h("label", { class: "field" }, h("span", {}, label), input, hint ? h("small", { class: "hint" }, hint) : null);
+}
+
+function passwordInput(autocomplete) {
+  const input = h("input", { type: "password", autocomplete, required: true, minlength: autocomplete === "new-password" ? 8 : null });
+  const toggle = h("button", { type: "button", class: "pw-toggle", "aria-label": "Show password", onclick: () => {
+    const show = input.type === "password";
+    input.type = show ? "text" : "password";
+    toggle.textContent = show ? "Hide" : "Show";
+    toggle.setAttribute("aria-label", show ? "Hide password" : "Show password");
+    input.focus();
+  } }, "Show");
+  return { input, box: h("div", { class: "pw" }, input, toggle) };
+}
+
+// Runs a form's request with the button busy, so a slow server never looks frozen.
+async function busy(button, text, work) {
+  const label = button.textContent;
+  button.disabled = true;
+  button.classList.add("busy");
+  button.textContent = text;
+  try { return await work(); } finally { button.disabled = false; button.classList.remove("busy"); button.textContent = label; }
+}
+
+function signInBox(patientPage, done) {
+  const err = h("p", { class: "signin-err", role: "alert" });
+  const status = h("div", { class: "si-status", hidden: true, role: "status" });
+  const body = h("div", { class: "si-body" });
+  const box = h("div", { class: "card signin", role: "dialog", "aria-modal": "true", "aria-labelledby": "si-title" },
+    h("div", { class: "si-brand" }, brandMark(22), h("span", {}, "Smart Ambulance")),
+    h("h2", { id: "si-title" }, patientPage ? "Sign in with your phone" : "Welcome back"),
+    h("p", { class: "si-sub" }, patientPage ? "We send a one-time code to your mobile."
+      : `This screen is for ${PAGE.roles.map((r) => ROLE_NAMES[r]).filter(Boolean).join(" or ").toLowerCase()} accounts.`),
+    status, body);
+  const veil = h("div", { class: "signin-veil" }, box);
+  const fail = (e) => { err.textContent = e.message; };
+  let cfg = {}, tab = "login";
+
+  const render = () => {
+    body.innerHTML = "";
+    if (patientPage) return body.append(phoneForm());
+    const modes = cfg.signup && cfg.signup !== "off" && PAGE.roles.some((r) => ROLE_NAMES[r]);
+    if (modes) {
+      const tabBtn = (id, text) => h("button", { type: "button", role: "tab", "aria-selected": String(tab === id), class: tab === id ? "on" : "",
+        onclick: () => { tab = id; err.textContent = ""; box.querySelector("#si-title").textContent = id === "login" ? "Welcome back" : "Create your account"; render(); body.querySelector("input")?.focus(); } }, text);
+      body.append(h("div", { class: "si-tabs", role: "tablist" }, tabBtn("login", "Sign in"), tabBtn("create", "Create account")));
+    }
+    body.append(tab === "create" && modes ? createForm() : loginForm());
+    if (cfg.demo && tab === "login") body.append(h("p", { class: "si-demo" }, demoHint(cfg)));
+  };
+
+  function loginForm() {
+    const user = h("input", { autocomplete: "username", autocapitalize: "none", spellcheck: "false", required: true });
+    const pw = passwordInput("current-password");
+    const submit = h("button", { class: "primary wide", type: "submit" }, "Sign in");
+    return h("form", { class: "si-form", onsubmit: async (ev) => {
+      ev.preventDefault(); err.textContent = "";
+      try {
+        const x = await busy(submit, "Signing in…", () => rawApi("/api/auth/login", { user: user.value.trim(), password: pw.input.value }));
+        if (!PAGE.roles.includes(x.role)) throw new Error(`That is a ${ROLE_NAMES[x.role] || x.role} account. This screen is for ${PAGE.roles.map((r) => ROLE_NAMES[r]).join(" or ")}.`);
+        done(x);
+      } catch (e) { fail(e); }
+    } }, field("User name", user), field("Password", pw.box), err, submit);
+  }
+
+  function createForm() {
+    const roles = PAGE.roles.filter((r) => ROLE_NAMES[r]);
+    const name = h("input", { autocomplete: "name", required: true, maxlength: 60 });
+    const role = h("select", {}, ...roles.map((r) => h("option", { value: r }, ROLE_NAMES[r])));
+    const place = h("select", {});
+    const placeField = field("Works at", place);
+    const user = h("input", { autocomplete: "username", autocapitalize: "none", spellcheck: "false", required: true, pattern: "[a-z0-9][a-z0-9._\\-]{2,31}", maxlength: 32 });
+    const pw = passwordInput("new-password");
+    const code = h("input", { autocomplete: "off", required: true });
+    const submit = h("button", { class: "primary wide", type: "submit" }, "Create account");
+    let userTouched = false;
+    user.addEventListener("input", () => { userTouched = true; user.value = user.value.toLowerCase(); });
+    name.addEventListener("input", () => {  // suggest a user name from the name: "Asha Rao" -> "asha.rao"
+      if (!userTouched) user.value = name.value.toLowerCase().normalize("NFKD").replace(/[^a-z0-9 ]/g, "").trim().split(/\s+/).join(".").slice(0, 32);
+    });
+    const fillPlaces = () => {
+      const list = (cfg.places || {})[role.value];
+      placeField.hidden = !list;
+      place.innerHTML = "";
+      if (list) {
+        placeField.querySelector("span").textContent = PLACE_NAMES[role.value];
+        place.append(...list.map((p) => h("option", { value: p.id }, p.name)));
+      }
+    };
+    role.onchange = fillPlaces;
+    fillPlaces();
+    return h("form", { class: "si-form", onsubmit: async (ev) => {
+      ev.preventDefault(); err.textContent = "";
+      try {
+        done(await busy(submit, "Creating your account…", () => rawApi("/api/auth/register", {
+          name: name.value, role: role.value, scope: placeField.hidden ? "" : place.value,
+          user: user.value.trim(), password: pw.input.value, code: code.value })));
+      } catch (e) { fail(e); }
+    } },
+      field("Your name", name),
+      roles.length > 1 ? field("Role", role) : null,
+      placeField,
+      field("User name", user, "3 to 32 small letters, digits, dots or dashes. You sign in with it."),
+      field("Password", pw.box, "At least 8 characters."),
+      cfg.signup === "code" ? field("Sign-up code", code, "Your organiser gives you this code.") : null,
+      err, submit,
+      cfg.signup === "open" ? h("p", { class: "si-demo" }, "Test version: anyone can make an account here. On a real server the organiser sets a sign-up code.") : null);
+  }
+
+  function phoneForm() {
+    const phone = h("input", { type: "tel", inputmode: "tel", autocomplete: "tel", required: true, placeholder: "98480 00001" });
+    const code = h("input", { inputmode: "numeric", autocomplete: "one-time-code", maxlength: 6, required: true, placeholder: "6-digit code" });
+    const hint = h("p", { class: "si-demo", "aria-live": "polite" });
+    const send = h("button", { class: "primary wide", type: "submit" }, "Send code");
+    const verify = h("button", { class: "primary wide", type: "submit" }, "Sign in");
+    const step2 = h("form", { class: "si-form", hidden: true, onsubmit: async (ev) => {
+      ev.preventDefault(); err.textContent = "";
+      try { done(await busy(verify, "Checking…", () => rawApi("/api/auth/otp/verify", { phone: phone.value, code: code.value }))); } catch (e) { fail(e); }
+    } }, field("Code", code), verify);
+    const step1 = h("form", { class: "si-form", onsubmit: async (ev) => {
+      ev.preventDefault(); err.textContent = "";
+      try {
+        const r = await busy(send, "Sending…", () => rawApi("/api/auth/otp", { phone: phone.value }));
+        step2.hidden = false;
+        send.textContent = "Send a new code"; send.className = "wide";
+        hint.textContent = r.demo_code ? `Demo: no SMS is sent. Your code is ${r.demo_code}.` : "We sent a code by SMS. It works for 5 minutes.";
+        code.focus();
+      } catch (e) { fail(e); }
+    } }, field("Mobile number", phone), send);
+    const wrap = h("div", {}, step1, step2, hint, err);
+    if (cfg.demo) wrap.append(h("p", { class: "si-demo" }, "Demo profiles: Ravi Kumar 98480 00001 (his contact: 98480 00002), Fatima Begum 98480 00011."));
+    if (cfg.sms_signin === false) err.textContent = "Phone sign-in is not set up on this server. In an emergency call 108.";
+    return wrap;
+  }
+
+  // The free server sleeps when nobody uses it. Say so, and keep trying until it answers.
+  const started = Date.now();
+  const check = async () => {
+    try {
+      cfg = await rawApi("/api/auth/config", undefined, undefined, undefined, 10000);
+      status.hidden = true;
+      render();
+    } catch (e) {
+      const waited = (Date.now() - started) / 1000;
+      status.hidden = false;
+      status.replaceChildren(h("span", { class: "spin", "aria-hidden": "true" }),
+        h("div", {}, h("b", {}, waited < 90 ? "Waking the server" : "The server is not answering"),
+          h("div", {}, waited < 90 ? "The free server sleeps when nobody uses it. This takes up to a minute; you can fill in the form meanwhile."
+            : "Still trying. If this goes on, the server may have stopped: its owner should look at the logs on Render.")));
+      setTimeout(check, 4000);
+    }
+  };
+  render();
+  check();
+  return { veil };
 }
 
 function demoHint(cfg) {
   const ex = { dispatcher: "dispatcher", hospital: "hospital-H1", crew: "crew-A1", police: "police-<junction id>" };
-  return `Demo accounts (simulated city only): ${PAGE.roles.map((r) => ex[r]).filter(Boolean).join(", ")}; ${cfg.demo_password ? `password "${cfg.demo_password}"` : "ask the organiser for the password"}.`;
+  return `Demo accounts: ${PAGE.roles.map((r) => ex[r]).filter(Boolean).join(", ")}; ${cfg.demo_password ? `password "${cfg.demo_password}"` : "ask the organiser for the password"}.`;
 }
 
 function showWho() {
@@ -102,14 +227,23 @@ function showWho() {
     h("a", { href: "#", onclick: (ev) => { ev.preventDefault(); dropSession(); location.reload(); } }, icon("log-out", 15), "Sign out")));
 }
 
-async function rawApi(path, body, method, token) {
+async function rawApi(path, body, method, token, timeoutMs = 30000) {
   const opts = { method: method || (body === undefined ? "GET" : "POST"), headers: {} };
+  if (window.AbortSignal && AbortSignal.timeout) opts.signal = AbortSignal.timeout(timeoutMs);
   if (body !== undefined) {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
   }
   if (token) opts.headers.Authorization = `Bearer ${token}`;
-  const r = await fetch(API + path, opts);
+  let r;
+  try {
+    r = await fetch(API + path, opts);
+  } catch {  // offline, server asleep or down, or blocked: never show the browser's "Failed to fetch"
+    const e = new Error(navigator.onLine === false ? "You are offline. Check your internet and try again."
+      : "Cannot reach the server. If it was asleep it wakes in about a minute; try again then.");
+    e.status = 0;
+    throw e;
+  }
   const data = await r.json().catch(() => ({}));
   if (!r.ok) {
     const e = new Error(data.detail || r.statusText);

@@ -109,6 +109,19 @@ What this test version is not:
 Only the signed-in crew of an ambulance can send its position, so nobody else can move an
 ambulance on the map or trigger alerts with it. Each rule has a test in `tests/test_auth.py`.
 
+### Creating an account
+
+Every staff sign-in box has a **Create account** tab: your name, role, where you work (the
+hospital, ambulance or police post), a user name and a password of at least 8 characters.
+The account is saved in the database (`accounts` table), so it survives restarts, and you are
+signed in straight away.
+
+- **Test site (`SIMULATE=1`):** anyone can create an account, the same as the public demo accounts.
+- **With `SIGNUP_CODE` set** (Render, **Environment**): the form asks for that code. Give it
+  only to your staff. Do this before any real use.
+- **Real use without `SIGNUP_CODE`:** sign-up is off; add accounts with `python -m app.auth add`.
+- Sign-up tries are limited to 10 an hour per network, right or wrong, so the code cannot be guessed.
+
 How it works:
 - **Tokens:** signed with HMAC-SHA512 and good for 12 hours (staff) or 30 days (patients).
 - **Passwords:** stored as PBKDF2-SHA512 hashes.

@@ -23,7 +23,7 @@ def db(request, tmp_path):
         pytest.skip("set TEST_DATABASE_URL to also test PostgreSQL")
     import psycopg
     with psycopg.connect(PG, autocommit=True) as c:
-        for t in ("profiles", "emergencies", "alerts", "reports", "hospitals", "ambulances", "usual_speeds", "meta"):
+        for t in ("profiles", "emergencies", "alerts", "reports", "hospitals", "ambulances", "usual_speeds", "meta", "accounts"):
             c.execute(f"DROP TABLE IF EXISTS {t}")
     return PG
 
@@ -227,3 +227,14 @@ def test_supabase_sql_runs_on_postgres():
     with psycopg.connect(PG, autocommit=True) as c:
         c.execute(schema_sql())
         c.execute(schema_sql())  # twice: safe to rerun
+
+
+def test_staff_accounts_survive_restart(db):
+    from app.auth import Auth
+    a = Auth(b"k" * 32, None, demo=True, store=Store(db))
+    a.register("asha.r", "long-enough-pw", "crew", "A1", "Asha R")
+    b = Auth(b"k" * 32, None, demo=True, store=Store(db))
+    b.load()
+    assert b.accounts["asha.r"]["scope"] == "A1"
+    token, s = b.login("asha.r", "long-enough-pw")
+    assert s.role == "crew" and s.name == "Asha R"
