@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dispatcher – Smart Ambulance</title><link rel="stylesheet" href="style.css"></head>
+<body><script src="config.js"></script><script src="common.js"></script><script>document.body.prepend(nav("dispatcher.html"))</script>
+<main class="grid">
+  <section>
+    <div class="card">
+      <h2>Map tools</h2>
+      <div class="row">
+        <label><input type="radio" name="mode" value="select" checked> Select</label>
+        <label><input type="radio" name="mode" value="sos"> Place test SOS</label>
+        <label><input type="radio" name="mode" value="block"> Block road</label>
+        <label><input type="radio" name="mode" value="clear"> Clear road</label>
+        <label><input type="radio" name="mode" value="jam"> Make jam</label>
+      </div>
+      <p class="muted" id="hint">Click an emergency to see it. Hover a road to see its speed and where the number came from.</p>
+    </div>
+    <div class="card"><h2>Emergencies</h2><div id="list"><p class="muted">No active emergencies.</p></div></div>
+    <div class="card" id="detail" hidden></div>
+    <div class="card"><h2>Pilot measures</h2><div id="metrics" class="kv"></div></div>
+  </section>
+  <section class="mapbox"><div id="map"></div><div id="legend"></div>
+    <p class="muted" id="clock" style="padding:0 8px"></p></section>
+</main>
+<script>
+let map, state, selected = null, seenSos = new Set(JSON.parse(sessionStorage.getItem("seenSos") || "[]"));
+const mode = () => document.querySelector("input[name=mode]:checked").value;
+const PRI = (p) => p ? h("span", { class: `pill ${p}` }, p) : h("span", { class: "pill" }, "not triaged");
+
+async function init() {
+  await signInFor(["dispatcher"]);
+  const net = await api("/api/network");
+  map = new CityMap($("#map"), net, { onClick: onMapClick, onSegment: onSegment });
+  $("#legend").append(legend());
+  live("/ws/dispatch", (m) => { if (m.type === "sos") { refresh(); speak("New S O S"); } });
+  refresh();
+  setInterval(refresh, 1000);
+  setInterval(loadMetrics, 4000);
+  loadMetrics();
+}
+
+async function onMapClick(pos) {
+  if (mode() === "sos") {
+    const r = await api("/api/sos", { lat: pos[0], lng: pos[1], phone: "+91-99999-00000", source: "app" });
+    selected = r.id;
+    refresh();
+  }
+}
+async function onSegment(sid) {
+  const m = mode();
+  try {
+    if (m === "block" || m === "clear") await api("/api/reports", { segment: sid, kind: m, by: "dispatcher" });
+    else if (m === "jam") await api(`/api/sim/jam/${encodeURIComponent(sid)}?minutes=15`, {});
+    $("#hint").textContent = m === "select" ? sid : `${m} sent for ${sid}`;
+  } catch (e) { alert(e.message); }
+  refresh();
+}
+
+async function refresh() {
+  state = await api("/api/state");
+  map.setTraffic(state.traffic);
+  $("#clock").textContent = `Simulated time ${fmtTime(state.time)} · running ${state.speed}× real time`;
+  for (const hsp of state.hospitals) map.marker("h" + hsp.id, "hospital", hsp.pos, `${shortName(hsp.name)} · ${hsp.free_beds} beds`);
+  for (const c of state.cars) map.marker("c" + c.id, "car", c.pos, null, { parked: c.parked });
+  for (const a of state.ambulances) map.marker("a" + a.id, "ambulance", a.pos, a.vehicle_no.slice(-4), { heading: a.heading });
+  const routes = [];
+  for (const e of state.emergencies) {
+    if (e.status !== "reached") map.marker("p" + e.id, "patient", e.pos, e.id, { onClick: () => { selected = e.id; refresh(); } });
+    if (e.route && e.status !== "arrived") routes.push({ points: e.route.points, color: e.id === selected ? "#1971c2" : "#868e96" });
+  }
+  map.setRoutes(routes);
+  map.sweep();
+  renderList();
+  renderDetail();
+}
+
+function renderList() {
+  const list = $("#list");
+  const items = state.emergencies.filter((e) => e.status !== "reached").sort((a, b) => b.created - a.created);
+  list.innerHTML = "";
+  if (!items.length) list.append(h("p", { class: "muted" }, "No active emergencies. Press SOS in the patient app or place a test SOS."));
+  for (const e of items) {
+    const isNew = e.status === "requested" && !seenSos.has(e.id);
+    list.append(h("div", { class: `emg ${e.id === selected ? "sel" : ""} ${isNew ? "new" : ""}`, onclick: () => {
+      selected = e.id; seenSos.add(e.id); sessionStorage.setItem("seenSos", JSON.stringify([...seenSos])); refresh(); } },
+      h("div", { class: "row" }, h("b", {}, e.id), PRI(e.priority), h("span", { class: "pill" }, e.status.replace(/_/g, " ")),
+        e.ambulance ? h("span", {}, `🚑 ${e.ambulance.vehicle_no}`) : null,
+        e.eta_s ? h("span", {}, `ETA ${fmtEta(e.eta_s)}`) : null),
+      h("div", { class: "muted" }, `${e.profile ? e.profile.name : "Unknown caller"} · ${e.caller_phone || "no phone"} · via ${e.source}${e.booked_by ? " (family: " + e.booked_by + ")" : ""}`)));
+  }
+}
+
+function triageForm(e) {
+  const q = (name, label) => h("div", { class: "row" }, h("span", { style: "width:150px" }, label),
+    ...[["yes", "Yes"], ["no", "No"], ["", "Not sure"]].map(([v, l]) =>
+      h("label", {}, h("input", { type: "radio", name, value: v, checked: v === "" }), " ", l)));
+  const val = (n) => { const v = document.querySelector(`input[name=${n}]:checked`).value; return v === "" ? null : v === "yes"; };
+  return h("div", {},
+    h("p", { class: "muted" }, `Call back ${e.caller_phone || "the caller"} and ask:`),
+    q("conscious", "Conscious?"), q("breathing", "Breathing normally?"), q("bleeding", "Heavy bleeding?"), q("chest_pain", "Chest pain?"),
+    h("div", { class: "row" },
+      h("button", { class: "primary", onclick: async () => {
+        await api(`/api/emergencies/${e.id}/triage`, { answered: true, conscious: val("conscious"), breathing: val("breathing"), bleeding: val("bleeding"), chest_pain: val("chest_pain") });
+        refresh(); } }, "Dispatch"),
+      h("button", { class: "danger", onclick: async () => { await api(`/api/emergencies/${e.id}/triage`, { answered: false }); refresh(); } },
+        "No answer – send ambulance")),
+    h("p", { class: "muted" }, "If nobody answers or the case is unclear, it is treated as an emergency. Sent automatically after 90 s."));
+}
+
+let lastDetailKey = "";
+function renderDetail() {
+  const e = state.emergencies.find((x) => x.id === selected);
+  const box = $("#detail");
+  if (!e) { box.hidden = true; return; }
+  // Keep the triage form stable while the dispatcher is filling it in.
+  const key = e.id + e.status;
+  if (e.status === "requested" && lastDetailKey === key) return;
+  lastDetailKey = key;
+  box.hidden = false;
+  box.innerHTML = "";
+  box.append(h("h2", {}, `${e.id} · ${e.status.replace(/_/g, " ")}`));
+  if (e.status === "requested") box.append(triageForm(e));
+  const p = e.profile;
+  box.append(h("div", { class: "kv" },
+    h("b", {}, "Patient"), p ? `${p.name} · ${p.blood_group || "blood group ?"}` : "No profile",
+    p && h("b", {}, "Allergies"), p && (p.allergies || "none recorded"),
+    p && h("b", {}, "Conditions"), p && `${p.conditions || "–"} · ${p.medicines || ""}`,
+    p && h("b", {}, "Landmark"), p && (p.landmark || "–"),
+    p && h("b", {}, "Contact"), p && p.contact,
+    h("b", {}, "Triage"), e.triage.priority ? `${e.triage.priority}, ${e.triage.needs}, ${e.triage.specialty}${e.triage.unclear ? " (no answer/unclear)" : ""}` : "pending",
+    h("b", {}, "Ambulance"), e.ambulance ? `${e.ambulance.vehicle_no} (${e.ambulance.type}) · ${e.ambulance.crew_phone}` : "–",
+    h("b", {}, "ETA"), fmtEta(e.eta_s),
+    h("b", {}, "Alerts"), `${e.alerts.drivers} drivers · police at ${e.alerts.police.join(", ") || "none yet"}`,
+    h("b", {}, "Tracking link"), h("a", { href: `track.html?code=${e.code}`, target: "_blank" }, "open family view")));
+  if (e.ranking.length) {
+    box.append(h("h3", {}, "Hospital ranking"), h("table", {},
+      h("tr", {}, h("th", {}, "Hospital"), h("th", {}, "Specialty"), h("th", {}, "Beds"), h("th", {}, "Travel + wait")),
+      ...e.ranking.map((r) => h("tr", { style: r.hospital === e.hospital ? "background:#e7f5ff" : "" },
+        h("td", {}, r.name, r.hospital === e.hospital ? ` (${e.hospital_status})` : ""), h("td", {}, r.has_specialty ? "✓" : "✗"),
+        h("td", {}, `${r.free_beds}${r.beds_stale ? " (old – phone)" : ""}`), h("td", {}, fmtEta(r.total_s))))));
+  }
+  if (e.vitals.length) box.append(h("h3", {}, "Latest vitals"), vitalsTable(e.vitals));
+  box.append(h("h3", {}, "Timeline"), h("div", { class: "events" }, ...[...e.events].reverse().map((ev) => h("div", {}, `${fmtTime(ev.t)} · ${ev.text}`))));
+  const actions = h("div", { class: "row" });
+  if (e.status === "arrived") actions.append(h("button", { onclick: () => api(`/api/emergencies/${e.id}/status/to_hospital`, {}).then(refresh) }, "Leave for hospital"));
+  actions.append(h("button", { onclick: () => api(`/api/emergencies/${e.id}/status/closed`, {}).then(refresh) }, "Close trip"));
+  box.append(actions);
+}
+
+function vitalsTable(vs) {
+  const v = vs[vs.length - 1];
+  return h("table", { class: "vitals" }, h("tr", {}, ...["SpO2", "Pulse", "BP", "Resp", "Temp", "Sugar", "ECG"].map((x) => h("th", {}, x))),
+    h("tr", {}, h("td", {}, v.spo2 ?? "–"), h("td", {}, v.pulse ?? "–"), h("td", {}, v.bp ?? "–"), h("td", {}, v.resp_rate ?? "–"),
+      h("td", {}, v.temp_c ?? "–"), h("td", {}, v.sugar_mgdl ?? "–"), h("td", {}, v.ecg ?? "–")));
+}
+
+async function loadMetrics() {
+  const m = await api("/api/metrics");
+  const show = (x, unit = "") => (x == null ? "not measured yet" : `${x}${unit}`);
+  $("#metrics").innerHTML = "";
+  $("#metrics").append(
+    h("b", {}, "SOS → dispatcher"), show(m.sos_to_dispatcher_s, " s (target < 5 s)"),
+    h("b", {}, "Alert delivery delay"), show(m.alert_delay_s, " s (target < 3 s)"),
+    h("b", {}, "Alerts sent"), `${m.alerts_sent} (${m.alerts_by_kind.driver} drivers, ${m.alerts_by_kind.police} police)`,
+    h("b", {}, "Segment time error"), m.segment_time_mae_blend_s == null ? "not measured yet" :
+      `${m.segment_time_mae_blend_s} s with prediction vs ${m.segment_time_mae_current_only_s} s with current speed alone`,
+    h("b", {}, "Ambulance factor"), `${m.ambulance_factor} × car time (learned from ${m.segments_measured} segments)`);
+}
+init();
+</script></body></html>

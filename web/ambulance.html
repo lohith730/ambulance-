@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ambulance app – Smart Ambulance</title><link rel="stylesheet" href="style.css"></head>
+<body><script src="config.js"></script><script src="common.js"></script><script>document.body.prepend(nav("ambulance.html"))</script>
+<main class="grid">
+  <section>
+    <div class="card"><div class="row"><label>Ambulance <select id="amb"></select></label>
+      <label><input type="checkbox" id="voice" checked> Voice</label></div>
+      <div id="voiceMsg"></div></div>
+    <div class="card" id="trip"><p class="muted">No active trip.</p></div>
+    <div class="card" id="vitalsCard" hidden>
+      <h2>Record vitals</h2>
+      <div class="kv">
+        <b>SpO2 %</b><input id="spo2" type="number" min="50" max="100">
+        <b>Pulse /min</b><input id="pulse" type="number">
+        <b>Blood pressure</b><input id="bp" placeholder="120/80">
+        <b>Breathing /min</b><input id="resp_rate" type="number">
+        <b>Temperature °C</b><input id="temp_c" type="number" step="0.1">
+        <b>Consciousness</b><select id="consciousness"><option>Alert</option><option>Responds to voice</option><option>Responds to pain</option><option>Unresponsive</option></select>
+        <b>Blood sugar mg/dL</b><input id="sugar_mgdl" type="number">
+        <b>ECG</b><input id="ecg" placeholder="e.g. sinus rhythm">
+      </div>
+      <div class="row"><button class="primary" id="sendVitals">Send to hospital</button><span class="muted" id="vitalsOk"></span></div>
+      <p class="muted">A doctor reviews the readings and confirms the care needed. Normal readings do not rule out a serious illness.</p>
+    </div>
+  </section>
+  <section class="mapbox"><div id="map"></div><div id="legend"></div></section>
+</main>
+<script>
+let map, sock, current = null;
+async function init() {
+  const me = await signInFor(["crew"]);
+  const st = await api("/api/state");
+  const sel = $("#amb");
+  sel.append(...st.ambulances.map((a) => h("option", { value: a.id }, `${a.vehicle_no} (${a.type})`)));
+  sel.value = me.scope;  // the crew account belongs to one ambulance
+  sel.disabled = true;
+  sel.onchange = () => { localStorage.setItem("amb", sel.value); connect(); };
+  map = new CityMap($("#map"), await api("/api/network"));
+  $("#legend").append(legend());
+  $("#sendVitals").onclick = sendVitals;
+  connect();
+  setInterval(poll, 1000);
+}
+function connect() {
+  sock && sock.stop();
+  current = null;
+  sock = live(`/ws/ambulance/${$("#amb").value}`, (m) => {
+    if (m.type === "voice") {
+      $("#voiceMsg").innerHTML = "";
+      $("#voiceMsg").append(h("div", { class: "alert-box" }, "🔊 " + m.message));
+      if ($("#voice").checked) speak(m.message, "en");
+    }
+  });
+  poll();
+}
+async function poll() {
+  const st = await api("/api/state");
+  map.setTraffic(st.traffic);
+  const me = st.ambulances.find((a) => a.id === $("#amb").value);
+  map.marker("me", "ambulance", me.pos, "", { heading: me.heading });
+  const e = st.emergencies.find((x) => x.ambulance && x.ambulance.id === me.id && !["reached", "closed"].includes(x.status));
+  current = e || null;
+  const box = $("#trip");
+  box.innerHTML = "";
+  $("#vitalsCard").hidden = !e;
+  if (!e) { box.append(h("p", { class: "muted" }, `No active trip. Status: ${me.status}.`)); map.setRoutes([]); map.sweep(); return; }
+  map.marker("pt", "patient", e.pos, "Patient");
+  const hsp = st.hospitals.find((x) => x.id === e.hospital);
+  if (hsp) map.marker("hsp", "hospital", hsp.pos, shortName(hsp.name));
+  map.setRoutes(e.route ? [{ points: e.route.points, color: "#e03131" }] : []);
+  map.sweep();
+  const p = e.profile;
+  box.append(h("h2", {}, `${e.id} · ${e.status.replace(/_/g, " ")}`),
+    h("div", { class: "big-eta" }, e.eta_s ? fmtEta(e.eta_s) : "–"),
+    h("p", { class: "muted" }, e.status === "to_hospital" ? `to ${hsp ? hsp.name : "hospital"} (${e.hospital_status})` : "to patient"),
+    h("div", { class: "kv" },
+      h("b", {}, "Priority"), `${e.priority} · ${e.specialty}`,
+      h("b", {}, "Patient"), p ? `${p.name}, ${p.blood_group}` : "No profile",
+      p && h("b", {}, "Allergies"), p && (p.allergies || "none recorded"),
+      p && h("b", {}, "Conditions"), p && `${p.conditions} · ${p.medicines}`,
+      p && h("b", {}, "Landmark"), p && h("strong", {}, p.landmark || "–"),
+      p && p.photo_url && h("b", {}, "House photo"), p && p.photo_url && h("img", { src: p.photo_url, style: "max-width:100%" }),
+      h("b", {}, "Caller"), h("a", { href: `tel:${e.caller_phone}` }, e.caller_phone || "–")),
+    h("div", { class: "row" },
+      e.status === "arrived" ? h("button", { class: "primary", onclick: () => api(`/api/emergencies/${e.id}/status/to_hospital`, {}).then(poll) }, "Patient on board – go to hospital") : null,
+      e.status === "to_hospital" ? h("button", { class: "ok", onclick: () => api(`/api/emergencies/${e.id}/status/reached`, {}).then(poll) }, "Reached hospital") : null));
+}
+async function sendVitals() {
+  if (!current) return;
+  const body = {};
+  for (const k of ["spo2", "pulse", "bp", "resp_rate", "temp_c", "consciousness", "sugar_mgdl", "ecg"]) {
+    const v = $("#" + k).value.trim();
+    if (v !== "") body[k] = ["bp", "consciousness", "ecg"].includes(k) ? v : Number(v);
+  }
+  await api(`/api/emergencies/${current.id}/vitals`, body);
+  $("#vitalsOk").textContent = `Sent at ${new Date().toLocaleTimeString()}`;
+}
+init();
+</script></body></html>

@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+server/data/accounts.json
+server/data/ambulance.db*

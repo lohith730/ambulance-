@@ -1,0 +1,34 @@
+{
+  "name": "Hyderabad pilot area (Punjagutta - Banjara Hills)",
+  "bbox": [
+    17.415,
+    78.435,
+    17.44,
+    78.46
+  ],
+  "osm_file": "hyderabad_pilot.osm.json",
+  "_note": "Places are lat/lng and snap to the nearest road junction. Hospital names, beds and specialties are DEMO DATA: replace them with your partner hospital before any real use.",
+  "hospitals": [
+    {"id": "H1", "name": "Pilot Hospital A (demo)", "at": [ 17.43485, 78.45038 ], "specialties": [ "general", "emergency", "trauma" ], "free_beds": 4, "waiting_min": 10, "phone": ""},
+    {"id": "H2", "name": "Pilot Hospital B (demo)", "at": [ 17.41599, 78.44265 ], "specialties": [ "general", "cardiology", "emergency" ], "free_beds": 2, "waiting_min": 5, "phone": ""},
+    {"id": "H3", "name": "Pilot Hospital C (demo)", "at": [ 17.43543, 78.45546 ], "specialties": [ "general", "trauma", "emergency" ], "free_beds": 0, "waiting_min": 4, "phone": ""}
+  ],
+  "ambulances": [
+    {"id": "A1", "vehicle_no": "TS09 EM 1081", "type": "ALS", "at": [ 17.43626, 78.43652 ]},
+    {"id": "A2", "vehicle_no": "TS09 EM 1082", "type": "BLS", "at": [ 17.42612, 78.44822 ]},
+    {"id": "A3", "vehicle_no": "TS09 EM 1083", "type": "ALS", "at": [ 17.41739, 78.45621 ]},
+    {"id": "A4", "vehicle_no": "TS09 EM 1084", "type": "BLS", "at": [ 17.43017, 78.44002 ]}
+  ],
+  "auto_police_posts": 4,
+  "police_posts": [],
+  "demo_homes": [
+    {
+      "at": [17.425, 78.44]
+    },
+    {
+      "at": [17.435, 78.455]
+    }
+  ],
+  "sim_cars": 120,
+  "main_road_within_m": 300
+}
