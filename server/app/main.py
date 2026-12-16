@@ -21,7 +21,7 @@ from . import auth as authmod
 from . import store as storemod
 from .auth import AuthError, Session, phone_key
 from .dispatch import Triage
-from .system import System
+from .system import OutsideArea, System
 
 log = logging.getLogger("smart_ambulance")
 
@@ -404,6 +404,8 @@ def sos(body: SOSIn, s: Session = Depends(role("patient", "dispatcher"))):
     pos = (body.lat, body.lng) if body.lat is not None and body.lng is not None else None
     try:
         e = system.sos(pos, body.profile_id, body.phone, body.language, body.source, body.booked_by)
+    except OutsideArea as exc:  # the screens show this one differently: the phone works, the place is not covered
+        raise HTTPException(422, str(exc))
     except ValueError as exc:
         bad(exc)
     return {"id": e.id, "code": e.code, "call": "108",

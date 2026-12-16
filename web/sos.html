@@ -13,12 +13,12 @@
     <div class="card" id="setup">
       <label class="field">Who needs help <select id="profile"></select></label>
       <label class="row" style="margin-top:12px"><input type="checkbox" id="family"> <span id="familyLbl"></span></label>
-      <p class="muted" id="where">Tap the map where you are, or use your phone's location.</p>
+      <p class="where" id="where"></p>
     </div>
   </div>
 </main>
 <script>
-let map, pos = null, profiles = [], countdown = null;
+let map, pos = null, posFrom = null, profiles = [], countdown = null;
 
 // Sample text only: the real steps must be written and approved by doctors.
 const FIRST_AID = {
@@ -26,6 +26,56 @@ const FIRST_AID = {
   trauma: ["Press firmly on the wound with a clean cloth.", "Do not remove anything stuck in the wound.", "Keep the person still and warm."],
   default: ["Stay with the person and keep them calm.", "If they are unconscious but breathing, turn them on their side.", "Keep the phone near you: the ambulance crew may call."],
 };
+
+// ---- the phone's location -------------------------------------------------------------
+// Pressing SOS asks the phone for its position while the countdown runs, and keeps the most
+// accurate fix it gets. A place tapped on the map always wins: the person chose it.
+const GPS = { watch: null, fix: null, error: null, waiting: [] };
+
+function gpsProblem() {
+  if (!window.isSecureContext) return "Location only works on a secure (https) address.";
+  if (!navigator.geolocation) return "This browser cannot share its location.";
+  return null;
+}
+
+function startGps() {
+  if (GPS.watch !== null || gpsProblem()) { GPS.error = GPS.error || gpsProblem(); return; }
+  GPS.error = null;
+  GPS.watch = navigator.geolocation.watchPosition((g) => {
+    const fix = { pos: [g.coords.latitude, g.coords.longitude], acc: Math.round(g.coords.accuracy) };
+    if (!GPS.fix || fix.acc <= GPS.fix.acc) GPS.fix = fix;  // keep the best one
+    GPS.error = null;
+    if (posFrom !== "map") { pos = GPS.fix.pos; posFrom = "gps"; showPos(); }
+    flushWaiters();
+  }, (err) => {
+    GPS.error = err.code === err.PERMISSION_DENIED
+      ? "Location is blocked for this site. Allow it from the lock icon next to the address, or tap the map where you are."
+      : "The phone could not find its location. Tap the map where you are.";
+    if (err.code === err.PERMISSION_DENIED) stopGps();
+    flushWaiters();
+  }, { enableHighAccuracy: true, maximumAge: 30000, timeout: 15000 });
+}
+
+function stopGps() {
+  if (GPS.watch !== null) navigator.geolocation.clearWatch(GPS.watch);
+  GPS.watch = null;
+}
+
+function flushWaiters() { GPS.waiting.splice(0).forEach((f) => f()); }
+
+// Wait for a first fix (or an error), at most ms.
+function gpsReady(ms) {
+  if (GPS.fix || GPS.error || posFrom === "map") return Promise.resolve();
+  return new Promise((res) => { GPS.waiting.push(res); setTimeout(res, ms); });
+}
+
+function locationLine() {
+  if ($("#family").checked) return [icon("map-pin", 16), "Using the saved address of the person you book for."];
+  if (posFrom === "map") return [icon("map-pin", 16), "Using the place you tapped on the map."];
+  if (GPS.fix) return [icon("locate-fixed", 16), `Location found, accurate to about ${GPS.fix.acc} m.`];
+  if (GPS.error) return [icon("circle-alert", 16), GPS.error];
+  return [h("span", { class: "spin" }), "Finding your location…"];
+}
 
 async function init() {
   $("#langbox").append(langPicker(render));
@@ -35,25 +85,27 @@ async function init() {
   sel.append(h("option", { value: "" }, "No saved profile"), ...profiles.map((p) => h("option", { value: p.id }, p.own ? `${p.name} (me)` : p.name)));
   sel.value = (profiles.find((p) => p.own) || profiles[0] || { id: "" }).id;
   const net = await api("/api/network");
-  map = new CityMap($("#map"), net, { markerScale: 2, onClick: (p) => { pos = p; showPos(); },
+  map = new CityMap($("#map"), net, { markerScale: 2, onClick: (p) => { pos = p; posFrom = "map"; showPos(); },
     padding: () => ({ top: 70, left: 30, right: 30, bottom: Math.min(innerHeight * 0.55, 520) }) });
   $("#locate").prepend(icon("locate-fixed", 16));
-  $("#locate").onclick = () => {
-    if (!navigator.geolocation) { $("#where").textContent = "This browser cannot share its location. Tap the map instead."; return; }
-    $("#where").textContent = "Finding your location…";
-    navigator.geolocation.getCurrentPosition((g) => {
-      pos = [g.coords.latitude, g.coords.longitude];
-      showPos();
-      map.map && map.map.flyTo({ center: [pos[1], pos[0]], zoom: 15, duration: matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 1500 });
-    }, () => { $("#where").textContent = "Location was not shared. Tap the map where you are instead."; },
-    { enableHighAccuracy: true, timeout: 10000 });
-  };
+  $("#locate").onclick = () => { posFrom = null; startGps(); showPos(); flyToPos(); };
+  // Already allowed before: show where they are straight away, without asking.
+  navigator.permissions?.query({ name: "geolocation" }).then((p) => { if (p.state === "granted") startGps(); }).catch(() => {});
   render();
+}
+
+let flown = false;
+function flyToPos() {
+  if (!pos || !map.map) return;
+  map.map.flyTo({ center: [pos[1], pos[0]], zoom: 15, duration: reducedMotion() ? 0 : 1500 });
 }
 
 function showPos() {
   if (pos) map.marker("me", "patient", pos, "You");
-  $("#where").textContent = pos ? `Your location is set: ${pos[0].toFixed(5)}, ${pos[1].toFixed(5)}. Tap again to move it.` : "Tap the map to show where you are.";
+  if (pos && posFrom === "gps" && !flown) { flown = true; flyToPos(); }
+  $("#where").replaceChildren(...locationLine());
+  const live = $("#cdWhere");
+  if (live) live.replaceChildren(...locationLine());
 }
 
 function render() {
@@ -61,6 +113,8 @@ function render() {
   const s = $("#screen");
   s.innerHTML = "";
   $("#setup").hidden = false;
+  $("#where").className = "where";
+  $("#where").replaceChildren(icon("locate-fixed", 16), "Your location is taken from your phone when you press SOS. You can also tap the map to set it yourself.");
   const tripId = sessionStorage.getItem("trip");
   if (tripId) return renderSent(JSON.parse(tripId));
   s.append(h("div", { class: "card", style: "text-align:center" },
@@ -70,11 +124,7 @@ function render() {
 }
 
 function startCountdown() {
-  if (!pos && !$("#family").checked) {
-    $("#where").textContent = "Tap the map below to show where you are, then press SOS again.";
-    $("#where").className = "note";
-    return;
-  }
+  if (!$("#family").checked && posFrom !== "map") startGps();  // asks for permission now, on the press
   let n = 5;
   const s = $("#screen");
   const draw = () => {
@@ -82,6 +132,7 @@ function startCountdown() {
     s.append(h("div", { class: "card", style: "text-align:center" },
       h("p", { style: "font-size:19px;font-weight:650;margin-top:12px" }, t("hold")),
       h("div", { class: "countdown num", "aria-live": "assertive" }, n),
+      h("p", { class: "where", id: "cdWhere", "aria-live": "polite" }, ...locationLine()),
       h("button", { style: "font-size:20px;padding:14px 44px;margin-bottom:10px", onclick: () => { clearInterval(countdown); render(); } }, t("cancel"))));
   };
   draw();
@@ -90,17 +141,55 @@ function startCountdown() {
 
 async function send() {
   const family = $("#family").checked;
+  if (!family && !pos) {  // no fix yet: give the phone a little longer, then ask for a tap
+    $("#screen").replaceChildren(h("div", { class: "card", style: "text-align:center" },
+      h("p", { class: "where", style: "justify-content:center;font-size:17px;font-weight:650" }, h("span", { class: "spin" }), "Getting your location…"),
+      h("p", { class: "muted" }, "This can take a few seconds outdoors, longer inside a building.")));
+    await gpsReady(10000);
+    if (!pos) return renderNoLocation();
+  }
   const body = { profile_id: $("#profile").value || null, language: getLang(), source: family ? "family" : "app",
     booked_by: family ? "Relative (via app)" : "" };
   if (pos && !family) { body.lat = pos[0]; body.lng = pos[1]; }
   try {
     const r = await api("/api/sos", body);
+    stopGps();
     sessionStorage.setItem("trip", JSON.stringify(r));
     renderSent(r);
   } catch (e) {
-    // No internet: prepare the SMS for the user to send.
+    if (e.status === 422) return renderOutside(e.message);
+    // No internet or no server: prepare the SMS for the user to send.
     renderSms(e.message);
   }
+}
+
+// The location could not be read: the map is the way to say where they are.
+function renderNoLocation() {
+  const sendBtn = h("button", { class: "danger wide", disabled: true, onclick: () => send() }, "Send SOS");
+  const wait = setInterval(() => { if (pos) { sendBtn.disabled = false; sendBtn.textContent = "Send SOS to this place"; clearInterval(wait); } }, 300);
+  $("#screen").replaceChildren(h("div", { class: "card" },
+    h("h2", {}, "Where are you?"),
+    h("p", {}, GPS.error || "Your location did not arrive in time."),
+    h("p", { class: "muted" }, "Tap the map above where you are, then send. In a real emergency call 108 now."),
+    h("div", { class: "row" }, sendBtn, h("a", { class: "btn", href: "tel:108" }, t("call108")),
+      h("button", { onclick: () => { clearInterval(wait); render(); } }, t("cancel")))));
+}
+
+// The phone works, but this place has no road data on this test server.
+function renderOutside(why) {
+  stopGps();
+  posFrom = null;  // the next SOS needs a place tapped inside the box
+  $("#screen").replaceChildren(h("div", { class: "card" },
+    h("h2", {}, "Outside the test area"),
+    h("p", {}, why.charAt(0).toUpperCase() + why.slice(1)),
+    h("p", { class: "muted" }, "This test version only covers the roads inside the dashed box on the map. To try it, tap a place inside the box and press SOS again."),
+    h("div", { class: "row" }, h("a", { class: "btn danger", href: "tel:108" }, t("call108")),
+      h("button", { onclick: () => { render(); showArea(); } }, "Try a place in the test area"))));
+}
+
+function showArea() {
+  if (!map.map || !map.bounds) return;
+  map.map.fitBounds(map.bounds, { padding: map.padding(), duration: reducedMotion() ? 0 : 1200 });
 }
 
 function renderSms(why) {

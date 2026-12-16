@@ -329,3 +329,10 @@ def test_register_endpoint(c, monkeypatch, tmp_path):
     assert c.get("/api/auth/me", headers=me).json() == {"role": "hospital", "scope": hid, "name": "Nurse K"}
     assert c.post("/api/auth/login", json={"user": "nurse.k", "password": "long-enough-pw"}).status_code == 200
     main.auth.accounts.pop("nurse.k", None)
+
+
+def test_sos_from_outside_the_test_area_says_so(c):
+    me = patient(c, "+91-98480-00031")
+    r = c.post("/api/sos", json={"lat": 28.6139, "lng": 77.2090}, headers=me)  # New Delhi
+    assert r.status_code == 422 and "outside the test area" in r.json()["detail"]
+    assert c.post("/api/sos", json={}, headers=me).status_code == 400  # no place at all
