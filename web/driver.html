@@ -1,18 +1,19 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Driver app – Smart Ambulance</title><link rel="stylesheet" href="style.css"></head>
+<meta name="theme-color" content="#0e2a47"><title>Driver app – Smart Ambulance</title>
+<link rel="preload" href="fonts/archivo-latin.woff2" as="font" type="font/woff2" crossorigin><link rel="stylesheet" href="style.css"></head>
 <body><script src="config.js"></script><script src="common.js"></script><script>document.body.prepend(nav("driver.html"))</script>
 <main class="grid">
   <section>
     <div class="card">
-      <div class="row" style="justify-content:space-between"><h2 style="margin:0">Driver app</h2><span id="langbox"></span></div>
+      <div class="row" style="justify-content:space-between;margin-top:0"><h2 style="margin:0">Drive as usual</h2><span id="langbox"></span></div>
       <p class="muted">Tap the map to put your car on a road, pick your direction, and leave this screen open.
-        You hear an alert only if an ambulance is behind you on its route (within 500 m, same direction).</p>
+        It speaks only when an ambulance is behind you on its route: within 500 m and going your way.</p>
       <div class="row"><label>Heading
         <select id="heading"><option value="0">North ↑</option><option value="90">East →</option><option value="180">South ↓</option><option value="270">West ←</option></select></label>
         <label>Speed km/h <input id="speed" type="number" value="20" style="width:70px"></label></div>
       <div class="row"><label><input type="checkbox" id="gps"> Use this phone's real GPS instead</label></div>
-      <p class="muted" id="me">Not placed yet.</p>
+      <p class="muted" id="me">Your car is not on the map yet.</p>
     </div>
     <div id="alert"></div>
   </section>
@@ -39,14 +40,14 @@ async function send() {
   if (!pos) return;
   if (!$("#gps").checked) heading = Number($("#heading").value);
   map.marker("me", "me", pos, "You", { heading });
-  $("#me").textContent = `You: ${pos[0].toFixed(5)}, ${pos[1].toFixed(5)} · heading ${heading}°`;
+  $("#me").textContent = `Your car: ${pos[0].toFixed(5)}, ${pos[1].toFixed(5)}, heading ${heading}°`;
   await api(`/api/drivers/${did}/location`, { lat: pos[0], lng: pos[1], heading, speed_kmph: Number($("#speed").value) });
 }
 function showAlert(id) {
   api(`/api/alerts/${id}/ack`, {});
   const msg = t("driverAlert");
   $("#alert").innerHTML = "";
-  $("#alert").append(h("div", { class: "alert-box" }, "🚑 " + msg));
+  $("#alert").append(h("div", { class: "alert-box", role: "alert", style: "font-size:28px" }, msg));
   speak(msg); // voice only: nobody needs to touch the phone
   setTimeout(() => { $("#alert").innerHTML = ""; }, 15000);
 }

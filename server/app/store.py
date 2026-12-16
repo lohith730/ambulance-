@@ -8,6 +8,8 @@ What is not kept: raw positions of driver-app phones (privacy) and simulated car
 DATABASE_URL picks the database:
   sqlite:///data/ambulance.db        (default for real use; a file next to the server)
   postgresql://user:pass@host/db     (needs:  pip install "psycopg[binary]")
+                                     Supabase works the same way: use its "Session pooler"
+                                     connection string (Project > Connect).
 
 Both use the same tables and SQL. Writes are small and happen when something changes.
 """
@@ -96,41 +98,89 @@ class Store:
                 import psycopg
             except ImportError as exc:
                 raise RuntimeError('PostgreSQL needs psycopg: pip install "psycopg[binary]"') from exc
-            self.conn = psycopg.connect(url, autocommit=True)
+            self._psycopg = psycopg
             self.pg = True
+            self.conn = self._pg_connect()
         else:
             raise ValueError("DATABASE_URL must start with sqlite:/// or postgresql://")
         for stmt in SCHEMA:
             self._exec(stmt)
+        if self.pg:
+            self._lock_tables()
         self._report_seq = int(self._all("SELECT MAX(seq) FROM reports")[0][0] or 0)
+
+    @property
+    def kind(self) -> str:
+        """What the record is kept in, for the status screen (never the address or password)."""
+        if not self.pg:
+            return "sqlite"
+        return "supabase" if "supabase." in self.url else "postgresql"
+
+    # ---- PostgreSQL / Supabase ---------------------------------------------------------
+    def _pg_connect(self):
+        url = self.url
+        if "supabase." in url and "sslmode=" not in url:
+            url += ("&" if "?" in url else "?") + "sslmode=require"
+        # prepare_threshold=None: Supabase's transaction pooler (port 6543) cannot keep prepared
+        # statements. Keepalives stop an idle connection being dropped silently.
+        return self._psycopg.connect(url, autocommit=True, prepare_threshold=None, connect_timeout=15,
+                                     keepalives=1, keepalives_idle=30, keepalives_interval=10, keepalives_count=3)
+
+    def _run(self, fn):
+        """Run fn(conn). If a PostgreSQL connection was lost (the database restarted, a pooler or
+        the network closed it), connect again and retry once. Every write here can be repeated."""
+        with self.lock:
+            if not self.pg:
+                return fn(self.conn)
+            try:
+                return fn(self.conn)
+            except (self._psycopg.OperationalError, self._psycopg.InterfaceError):
+                try:
+                    self.conn.close()
+                except Exception:
+                    pass
+                self.conn = self._pg_connect()
+                return fn(self.conn)
+
+    def _lock_tables(self) -> None:
+        """Supabase publishes tables in the public schema through its web API, where its public
+        key could read them. Row level security with no rules closes that door; this server
+        connects as the tables' owner, which is not affected."""
+        for stmt in SCHEMA:
+            if stmt.startswith("CREATE TABLE"):
+                table = stmt.split("EXISTS", 1)[1].split("(", 1)[0].strip()
+                try:
+                    self._exec(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
+                except Exception as exc:  # not the owner: say so, but keep working
+                    print(f"store: could not turn on row level security for {table}: {exc}")
 
     # ---- low level -------------------------------------------------------------
     def _sql(self, q: str) -> str:
         return q.replace("?", "%s") if self.pg else q
 
     def _exec(self, q: str, args: tuple = ()) -> None:
-        with self.lock:
-            self.conn.execute(self._sql(q), args)
+        self._run(lambda c: c.execute(self._sql(q), args))
 
     def _many(self, q: str, rows: list[tuple]) -> None:
         if not rows:
             return
-        with self.lock:
-            if self.pg:
-                with self.conn.cursor() as cur:
+        if self.pg:
+            def go(c):
+                with c.cursor() as cur:
                     cur.executemany(self._sql(q), rows)
-            else:
-                self.conn.execute("BEGIN")
-                try:
-                    self.conn.executemany(q, rows)
-                    self.conn.execute("COMMIT")
-                except Exception:
-                    self.conn.execute("ROLLBACK")
-                    raise
+            self._run(go)
+            return
+        with self.lock:
+            self.conn.execute("BEGIN")
+            try:
+                self.conn.executemany(q, rows)
+                self.conn.execute("COMMIT")
+            except Exception:
+                self.conn.execute("ROLLBACK")
+                raise
 
     def _all(self, q: str, args: tuple = ()) -> list[tuple]:
-        with self.lock:
-            return list(self.conn.execute(self._sql(q), args).fetchall())
+        return self._run(lambda c: list(c.execute(self._sql(q), args).fetchall()))
 
     def close(self) -> None:
         with self.lock:
@@ -182,7 +232,8 @@ class Store:
         with self.lock:
             self._report_seq += 1
             seq = self._report_seq
-        self._exec("INSERT INTO reports (seq, segment, kind, by_whom, t) VALUES (?, ?, ?, ?, ?)", (seq, sid, kind, by, t))
+        self._exec("INSERT INTO reports (seq, segment, kind, by_whom, t) VALUES (?, ?, ?, ?, ?) "
+                   "ON CONFLICT (seq) DO NOTHING", (seq, sid, kind, by, t))
 
     def blocked_segments(self) -> set[str]:
         """Roads whose latest report is a blockage (not yet cleared)."""

@@ -1022,6 +1022,7 @@ class System:
             return round(sum(x) / len(x), 2) if x else None
         delays = [a.received - a.sent for a in self.alerts if a.received is not None]
         return {
+            "storage": self.store.kind if self.store else "none (memory only: lost on restart)",
             "sos_to_dispatcher_s": mean(self.metrics["sos_latency"]),
             "alert_delay_s": mean(delays),
             "alerts_sent": len(self.alerts),

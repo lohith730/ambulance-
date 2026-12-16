@@ -1,18 +1,19 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SOS – Smart Ambulance</title><link rel="stylesheet" href="style.css"></head>
+<meta name="theme-color" content="#0e2a47"><title>SOS – Smart Ambulance</title>
+<link rel="preload" href="fonts/archivo-latin.woff2" as="font" type="font/woff2" crossorigin><link rel="stylesheet" href="style.css"></head>
 <body><script src="config.js"></script><script src="common.js"></script><script>document.body.prepend(nav("sos.html"))</script>
 <main class="phone">
-  <div class="card">
-    <div class="row" style="justify-content:space-between">
-      <label>Profile <select id="profile"></select></label>
+  <div id="screen"></div>
+  <div class="card" id="setup">
+    <div class="row" style="justify-content:space-between;margin-top:0">
+      <label>Who needs help <select id="profile"></select></label>
       <span id="langbox"></span>
     </div>
     <label class="row"><input type="checkbox" id="family"> <span id="familyLbl"></span></label>
-    <p class="muted" id="where">Location: tap the map below to set where you are (the demo city is simulated).</p>
-    <div id="map" style="border-radius:8px;overflow:hidden"></div>
+    <p class="muted" id="where">Tap the map to show where you are. In this test the map stands in for your phone's location.</p>
+    <div id="map" style="border-radius:4px;overflow:hidden"></div>
   </div>
-  <div id="screen"></div>
 </main>
 <script>
 let map, pos = null, profiles = [], countdown = null;
@@ -29,7 +30,7 @@ async function init() {
   await signInFor(["patient"]);
   profiles = await api("/api/profiles");  // your own profile and relatives who list you as contact
   const sel = $("#profile");
-  sel.append(h("option", { value: "" }, "No profile"), ...profiles.map((p) => h("option", { value: p.id }, `${p.name} (${p.id})`)));
+  sel.append(h("option", { value: "" }, "No saved profile"), ...profiles.map((p) => h("option", { value: p.id }, p.own ? `${p.name} (me)` : p.name)));
   sel.value = (profiles.find((p) => p.own) || profiles[0] || { id: "" }).id;
   const net = await api("/api/network");
   map = new CityMap($("#map"), net, { markerScale: 2, onClick: (p) => { pos = p; showPos(); } });
@@ -39,29 +40,37 @@ async function init() {
 
 function showPos() {
   if (pos) map.marker("me", "patient", pos, "You");
-  $("#where").textContent = pos ? `Location: ${pos[0].toFixed(5)}, ${pos[1].toFixed(5)}` : "Location: tap the map to set where you are.";
+  $("#where").textContent = pos ? `Your location is set: ${pos[0].toFixed(5)}, ${pos[1].toFixed(5)}. Tap again to move it.` : "Tap the map to show where you are.";
 }
 
 function render() {
   $("#familyLbl").textContent = t("family");
   const s = $("#screen");
   s.innerHTML = "";
+  $("#setup").hidden = false;
   const tripId = sessionStorage.getItem("trip");
   if (tripId) return renderSent(JSON.parse(tripId));
   s.append(h("div", { class: "card", style: "text-align:center" },
-    h("button", { class: "sos-btn", onclick: startCountdown }, t("sos")),
-    h("p", { class: "muted" }, "One press sends your location and medical profile, then calls 108.")));
+    h("button", { class: "sos-btn", onclick: startCountdown, "aria-describedby": "sosNote" }, t("sos")),
+    h("p", { id: "sosNote" }, "One press sends your location and medical profile. You have 5 seconds to cancel."),
+    h("p", { class: "muted" }, "Test version: no real ambulance comes. In a real emergency call 108.")));
 }
 
 function startCountdown() {
-  if (!pos && !$("#family").checked) { alert("Tap the map to set your location first."); return; }
+  if (!pos && !$("#family").checked) {
+    $("#where").textContent = "Tap the map below to show where you are, then press SOS again.";
+    $("#where").className = "note";
+    $("#map").scrollIntoView({ behavior: "smooth", block: "center" });
+    return;
+  }
   let n = 5;
   const s = $("#screen");
   const draw = () => {
     s.innerHTML = "";
     s.append(h("div", { class: "card", style: "text-align:center" },
-      h("p", { style: "font-size:20px" }, `${t("hold")} ${n}…`),
-      h("button", { class: "danger", style: "font-size:22px;padding:14px 40px", onclick: () => { clearInterval(countdown); render(); } }, t("cancel"))));
+      h("p", { style: "font-size:19px;font-weight:650;margin-top:12px" }, t("hold")),
+      h("div", { class: "countdown num", "aria-live": "assertive" }, n),
+      h("button", { style: "font-size:20px;padding:14px 44px;margin-bottom:10px", onclick: () => { clearInterval(countdown); render(); } }, t("cancel"))));
   };
   draw();
   countdown = setInterval(() => { n--; if (n <= 0) { clearInterval(countdown); send(); } else draw(); }, 1000);
@@ -94,14 +103,15 @@ let trackSock = null, aidShown = null;
 function renderSent(r) {
   const s = $("#screen");
   s.innerHTML = "";
-  const box = h("div", { class: "card" },
-    h("h2", {}, `✅ ${t("sent")}`),
-    h("div", { class: "row" }, h("a", { class: "btn danger", href: "tel:108" }, `📞 ${t("call108")}`),
+  $("#setup").hidden = true;  // the map and profile are no longer needed once help is coming
+  const box = h("div", { class: "card helping" },
+    h("h2", { style: "font-size:29px;font-stretch:75%" }, t("sent")),
+    h("div", { id: "eta", "aria-live": "polite" }),
+    h("div", { class: "row" }, h("a", { class: "btn danger", href: "tel:108" }, t("call108")),
       h("a", { class: "btn primary", href: `track.html?code=${r.code}` }, t("track")),
       h("a", { class: "btn", href: `sms:108?body=${encodeURIComponent(r.sms_fallback)}` }, t("sms"))),
-    h("p", { class: "muted" }, `The dispatcher will call you back. Share this link with family: `,
+    h("p", {}, `The dispatcher will call you back. Share this link with family: `,
       h("a", { href: `track.html?code=${r.code}` }, `${new URL("track.html", location.href).href.split("?")[0]}?code=${r.code.slice(0, 6)}…`)),
-    h("div", { id: "eta" }),
     h("h3", {}, t("firstAid")), h("ol", { id: "aid" }, ...FIRST_AID.default.map((x) => h("li", {}, x))),
     h("p", { class: "muted" }, "Sample first-aid text. In the real app these voice and picture steps are written and approved by doctors."),
     h("button", { onclick: () => { sessionStorage.removeItem("trip"); trackSock && trackSock.stop(); render(); } }, "New SOS"));
@@ -110,7 +120,9 @@ function renderSent(r) {
   trackSock = live(`/ws/track/${r.code}`, async (m) => {
     if (m.type === "update") {
       $("#eta").innerHTML = "";
-      $("#eta").append(h("p", {}, h("b", {}, t("st_" + m.trip.status)), m.trip.eta_s ? ` · ${t("eta")} ${fmtEta(m.trip.eta_s)}` : ""));
+      const coming = m.trip.eta_s && m.trip.status !== "arrived";
+      if (coming) $("#eta").append(h("div", { class: "muted" }, t("eta")), h("div", { class: "big-eta" }, fmtEta(m.trip.eta_s)));
+      $("#eta").append(h("p", { style: "font-weight:650;font-size:17px" }, t("st_" + m.trip.status)));
       if (aidShown === m.trip.status) return;
       aidShown = m.trip.status;
       if (m.trip.specialty) {

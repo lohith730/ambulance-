@@ -1,11 +1,12 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Ambulance app – Smart Ambulance</title><link rel="stylesheet" href="style.css"></head>
+<meta name="theme-color" content="#0e2a47"><title>Ambulance app – Smart Ambulance</title>
+<link rel="preload" href="fonts/archivo-latin.woff2" as="font" type="font/woff2" crossorigin><link rel="stylesheet" href="style.css"></head>
 <body><script src="config.js"></script><script src="common.js"></script><script>document.body.prepend(nav("ambulance.html"))</script>
 <main class="grid">
   <section>
-    <div class="card"><div class="row"><label>Ambulance <select id="amb"></select></label>
-      <label><input type="checkbox" id="voice" checked> Voice</label></div>
+    <div class="card"><div class="row" style="justify-content:space-between;margin-top:0"><label>Ambulance <select id="amb"></select></label>
+      <label><input type="checkbox" id="voice" checked> Speak route changes</label></div>
       <div id="voiceMsg"></div></div>
     <div class="card" id="trip"><p class="muted">No active trip.</p></div>
     <div class="card" id="vitalsCard" hidden>
@@ -48,7 +49,7 @@ function connect() {
   sock = live(`/ws/ambulance/${$("#amb").value}`, (m) => {
     if (m.type === "voice") {
       $("#voiceMsg").innerHTML = "";
-      $("#voiceMsg").append(h("div", { class: "alert-box" }, "🔊 " + m.message));
+      $("#voiceMsg").append(h("div", { class: "alert-box voice", role: "status" }, m.message));
       if ($("#voice").checked) speak(m.message, "en");
     }
   });
@@ -64,26 +65,27 @@ async function poll() {
   const box = $("#trip");
   box.innerHTML = "";
   $("#vitalsCard").hidden = !e;
-  if (!e) { box.append(h("p", { class: "muted" }, `No active trip. Status: ${me.status}.`)); map.setRoutes([]); map.sweep(); return; }
+  if (!e) { box.append(h("h2", {}, "No trip right now"), h("p", { class: "muted" }, `Ambulance status: ${me.status}. A new trip appears here as soon as the dispatcher assigns it.`)); map.setRoutes([]); map.sweep(); return; }
   map.marker("pt", "patient", e.pos, "Patient");
   const hsp = st.hospitals.find((x) => x.id === e.hospital);
   if (hsp) map.marker("hsp", "hospital", hsp.pos, shortName(hsp.name));
-  map.setRoutes(e.route ? [{ points: e.route.points, color: "#e03131" }] : []);
+  map.setRoutes(e.route ? [{ points: e.route.points, color: "#d7192f" }] : []);
   map.sweep();
   const p = e.profile;
-  box.append(h("h2", {}, `${e.id} · ${e.status.replace(/_/g, " ")}`),
+  box.append(h("div", { class: "row", style: "margin-top:0" }, h("span", { class: "id", style: "font-weight:750" }, e.id), h("span", { class: `pill ${e.priority}` }, e.priority), h("span", { class: "pill" }, e.status.replace(/_/g, " "))),
     h("div", { class: "big-eta" }, e.eta_s ? fmtEta(e.eta_s) : "–"),
-    h("p", { class: "muted" }, e.status === "to_hospital" ? `to ${hsp ? hsp.name : "hospital"} (${e.hospital_status})` : "to patient"),
+    h("p", { style: "font-weight:650;margin-top:0" }, e.status === "to_hospital" ? `to ${hsp ? hsp.name : "hospital"} (${e.hospital_status})` : "to the patient"),
     h("div", { class: "kv" },
-      h("b", {}, "Priority"), `${e.priority} · ${e.specialty}`,
-      h("b", {}, "Patient"), p ? `${p.name}, ${p.blood_group}` : "No profile",
+      h("b", {}, "Needs"), e.specialty,
+      h("b", {}, "Patient"), p ? `${p.name}, blood group ${p.blood_group}` : "No profile",
       p && h("b", {}, "Allergies"), p && (p.allergies || "none recorded"),
-      p && h("b", {}, "Conditions"), p && `${p.conditions} · ${p.medicines}`,
+      p && h("b", {}, "Conditions"), p && p.conditions,
+      p && h("b", {}, "Medicines"), p && p.medicines,
       p && h("b", {}, "Landmark"), p && h("strong", {}, p.landmark || "–"),
       p && p.photo_url && h("b", {}, "House photo"), p && p.photo_url && h("img", { src: p.photo_url, style: "max-width:100%" }),
       h("b", {}, "Caller"), h("a", { href: `tel:${e.caller_phone}` }, e.caller_phone || "–")),
     h("div", { class: "row" },
-      e.status === "arrived" ? h("button", { class: "primary", onclick: () => api(`/api/emergencies/${e.id}/status/to_hospital`, {}).then(poll) }, "Patient on board – go to hospital") : null,
+      e.status === "arrived" ? h("button", { class: "primary", onclick: () => api(`/api/emergencies/${e.id}/status/to_hospital`, {}).then(poll) }, "Patient on board: go to hospital") : null,
       e.status === "to_hospital" ? h("button", { class: "ok", onclick: () => api(`/api/emergencies/${e.id}/status/reached`, {}).then(poll) }, "Reached hospital") : null));
 }
 async function sendVitals() {
