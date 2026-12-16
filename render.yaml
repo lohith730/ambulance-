@@ -30,3 +30,5 @@ services:
         sync: false
       - key: CORS_ORIGINS      # your Vercel address, e.g. https://smart-ambulance.vercel.app
         sync: false
+      - key: DATABASE_URL      # optional: Supabase "Session pooler" string; without it trips are lost on restart
+        sync: false

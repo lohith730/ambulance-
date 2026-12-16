@@ -80,7 +80,7 @@ async function doSignIn() {
         done(x);
       }, fail);
       pw.addEventListener("keydown", (ev) => { if (ev.key === "Enter") go(); });
-      box.append(h("h2", {}, "Staff sign-in"), h("label", {}, "User ", user), h("label", {}, "Password ", pw),
+      box.append(h("h2", {}, "Sign in to continue"), h("label", {}, "User ", user), h("label", {}, "Password ", pw),
         h("button", { class: "primary", onclick: go }, "Sign in"), err,
         cfg.demo ? h("p", { class: "muted" }, demoHint(cfg)) : null);
     }
@@ -98,7 +98,7 @@ function showWho() {
   const s = session(), n = $("nav.top");
   if (!s || !n || s.role === "driver") return;
   n.querySelector(".who")?.remove();
-  n.append(h("span", { class: "who" }, `${s.name || s.scope} · `,
+  n.append(h("span", { class: "who" }, h("span", {}, s.name || s.scope),
     h("a", { href: "#", onclick: (ev) => { ev.preventDefault(); dropSession(); location.reload(); } }, "Sign out")));
 }
 
@@ -179,7 +179,8 @@ const svg = (tag, attrs = {}) => {
   return el;
 };
 
-const TRAFFIC_COLORS = { clear: "#2f9e44", slow: "#f08c00", jammed: "#e03131", blocked: "#212529" };
+const TRAFFIC_COLORS = { clear: "#1a8a66", slow: "#f0a202", jammed: "#d7192f", blocked: "#0e2a47" };
+const ROAD_COLOR = "#c9d1cb";
 
 class CityMap {
   constructor(container, network, opts = {}) {
@@ -218,7 +219,7 @@ class CityMap {
       const width = dense ? (s.main ? 3.5 : 2) : (s.main || s.free_flow >= 50 ? 6 : 4);
       const line = svg("polyline", {
         points: shifted.map((p) => p.map((v) => v.toFixed(1)).join(",")).join(" "), fill: "none",
-        stroke: "#ced4da", "stroke-width": width, "stroke-linecap": "round", "stroke-linejoin": "round", class: "seg",
+        stroke: opts.roadColor || ROAD_COLOR, "stroke-width": opts.roadWidth ? width * opts.roadWidth : width, "stroke-linecap": "round", "stroke-linejoin": "round", class: "seg",
       });
       line.dataset.id = s.id;
       line.dataset.road = s.road || "";
@@ -233,8 +234,8 @@ class CityMap {
       const [x, y] = this.xy(j.pos);
       if (j.police) {
         const g = svg("g", { class: "police" });
-        g.append(svg("rect", { x: x - 11, y: y - 11, width: 22, height: 22, rx: 5, fill: "#1c3d7a" }));
-        const t = svg("text", { x, y: y + 5, "text-anchor": "middle", "font-size": 14, fill: "#fff" });
+        g.append(svg("circle", { cx: x, cy: y, r: 11, fill: "#f0a202", stroke: "#fff", "stroke-width": 2 }));
+        const t = svg("text", { x, y: y + 5, "text-anchor": "middle", "font-size": 14, "font-weight": 800, fill: "#0e2a47" });
         t.textContent = "P";
         g.append(t);
         const title = svg("title");
@@ -242,11 +243,11 @@ class CityMap {
         g.append(title);
         this.layers.junctions.append(g);
       } else if (!dense) {
-        this.layers.junctions.append(svg("circle", { cx: x, cy: y, r: 4, fill: "#adb5bd" }));
+        this.layers.junctions.append(svg("circle", { cx: x, cy: y, r: 4, fill: "#aab4ad" }));
       }
     }
     if (network.name && network.name !== "Simulated grid") {
-      const credit = svg("text", { x: this.W - 8, y: this.H - 8, "text-anchor": "end", "font-size": 14, fill: "#868e96" });
+      const credit = svg("text", { x: this.W - 8, y: this.H - 8, "text-anchor": "end", "font-size": 14, fill: "#56636b" });
       credit.textContent = "Map data © OpenStreetMap contributors";
       this.layers.top.append(credit);
     }
@@ -274,7 +275,7 @@ class CityMap {
     for (const [sid, t] of Object.entries(traffic)) {
       const el = this.segEls[sid];
       if (!el) continue;
-      el.setAttribute("stroke", TRAFFIC_COLORS[t.status] || "#ced4da");
+      el.setAttribute("stroke", TRAFFIC_COLORS[t.status] || ROAD_COLOR);
       el.querySelector("title").textContent = `${el.dataset.road ? el.dataset.road + " · " : ""}${t.v} km/h, ${t.status} (from ${t.src}${t.n ? `, ${t.n} vehicles` : ""}) · ${sid}`;
       el.setAttribute("stroke-dasharray", t.status === "blocked" ? "6 6" : "");
     }
@@ -285,7 +286,7 @@ class CityMap {
     for (const r of routes) {
       if (!r.points || r.points.length < 2) continue;
       const pts = r.points.map((p) => this.xy(p).join(",")).join(" ");
-      this.layers.route.append(svg("polyline", { points: pts, fill: "none", stroke: r.color || "#1971c2",
+      this.layers.route.append(svg("polyline", { points: pts, fill: "none", stroke: r.color || "#2f6db5",
         "stroke-width": 14, "stroke-opacity": 0.28, "stroke-linejoin": "round", "stroke-linecap": "round" }));
     }
   }
@@ -297,19 +298,19 @@ class CityMap {
     if (!m) {
       m = svg("g", { class: `mk mk-${kind}` });
       if (kind === "ambulance") {
-        m.append(svg("rect", { x: -16, y: -11, width: 32, height: 22, rx: 5, fill: "#fff", stroke: "#e03131", "stroke-width": 3 }));
-        m.append(svg("path", { d: "M-3,-7h6v4h4v6h-4v4h-6v-4h-4v-6h4z", fill: "#e03131" }));
+        m.append(svg("rect", { x: -16, y: -11, width: 32, height: 22, rx: 5, fill: "#fff", stroke: "#d7192f", "stroke-width": 3 }));
+        m.append(svg("path", { d: "M-3,-7h6v4h4v6h-4v4h-6v-4h-4v-6h4z", fill: "#d7192f" }));
       } else if (kind === "patient") {
-        m.append(svg("circle", { r: 16, fill: "#e03131", "fill-opacity": 0.25 }));
-        m.append(svg("circle", { r: 8, fill: "#e03131", stroke: "#fff", "stroke-width": 2 }));
+        m.append(svg("circle", { r: 16, fill: "#d7192f", "fill-opacity": 0.22 }));
+        m.append(svg("circle", { r: 8, fill: "#d7192f", stroke: "#fff", "stroke-width": 2 }));
       } else if (kind === "hospital") {
-        m.append(svg("rect", { x: -14, y: -14, width: 28, height: 28, rx: 6, fill: "#1971c2" }));
+        m.append(svg("rect", { x: -14, y: -14, width: 28, height: 28, rx: 6, fill: "#0e2a47" }));
         m.append(svg("path", { d: "M-3,-9h6v6h6v6h-6v6h-6v-6h-6v-6h6z", fill: "#fff" }));
       } else if (kind === "me") {
-        m.append(svg("circle", { r: 11, fill: "#7048e8", stroke: "#fff", "stroke-width": 3 }));
-        m.append(svg("path", { d: "M0,-20 L6,-10 L-6,-10z", fill: "#7048e8", class: "arrow" }));
+        m.append(svg("circle", { r: 11, fill: "#2f6db5", stroke: "#fff", "stroke-width": 3 }));
+        m.append(svg("path", { d: "M0,-20 L6,-10 L-6,-10z", fill: "#2f6db5", class: "arrow" }));
       } else {
-        m.append(svg("circle", { r: extra.parked ? 3 : 4, fill: extra.parked ? "#adb5bd" : "#495057", "fill-opacity": 0.7 }));
+        m.append(svg("circle", { r: extra.parked ? 3 : 4, fill: extra.parked ? "#aab4ad" : "#56636b", "fill-opacity": 0.75 }));
       }
       if (label) {
         // Hospital names go below the icon, so an ambulance parked there does not cover them.
@@ -358,7 +359,7 @@ class CityMap {
 
 function legend() {
   return h("div", { class: "legend" },
-    ...Object.entries({ clear: "Clear (≥70%)", slow: "Slow (40–70%)", jammed: "Jammed (<40% for 2 min)", blocked: "Blocked" })
+    ...Object.entries({ clear: "Clear, 70% of normal speed or more", slow: "Slow, 40–70%", jammed: "Jammed, under 40% for 2 min", blocked: "Blocked" })
       .map(([k, v]) => h("span", {}, h("i", { style: `background:${TRAFFIC_COLORS[k]}` }), v)));
 }
 
@@ -422,9 +423,18 @@ function shortName(name) {
   return w.length > 1 ? `${w[0]} ${w[w.length - 1]}` : n.slice(0, 16);
 }
 
+// The mark: a white cross on siren red, the one red thing in the top bar.
+function brandMark(size = 26) {
+  const m = svg("svg", { width: size, height: size, viewBox: "0 0 26 26", "aria-hidden": "true" });
+  m.append(svg("rect", { width: 26, height: 26, rx: 5, fill: "#d7192f" }),
+    svg("path", { d: "M10 5h6v5h5v6h-5v5h-6v-5H5v-6h5z", fill: "#fff" }));
+  return m;
+}
+
 function nav(active) {
-  const links = [["index.html", "Home"], ["sos.html", "Patient app"], ["dispatcher.html", "Dispatcher"],
-    ["ambulance.html", "Ambulance app"], ["hospital.html", "Hospital"], ["police.html", "Traffic police"], ["driver.html", "Driver app"]];
-  return h("nav", { class: "top" }, h("strong", {}, "🚑 Smart Ambulance"),
-    ...links.map(([href, label]) => h("a", { href, class: href === active ? "on" : "" }, label)));
+  const links = [["sos.html", "Patient SOS"], ["dispatcher.html", "Dispatcher"],
+    ["ambulance.html", "Ambulance crew"], ["hospital.html", "Hospital"], ["police.html", "Traffic police"], ["driver.html", "Driver"]];
+  return h("nav", { class: "top", "aria-label": "Screens" },
+    h("a", { class: "brand", href: "index.html" }, brandMark(), "Smart Ambulance"),
+    ...links.map(([href, label]) => h("a", { href, class: `tab ${href === active ? "on" : ""}`, "aria-current": href === active ? "page" : false }, label)));
 }

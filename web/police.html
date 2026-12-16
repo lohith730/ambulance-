@@ -1,21 +1,22 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Traffic police – Smart Ambulance</title><link rel="stylesheet" href="style.css"></head>
+<meta name="theme-color" content="#0e2a47"><title>Traffic police – Smart Ambulance</title>
+<link rel="preload" href="fonts/archivo-latin.woff2" as="font" type="font/woff2" crossorigin><link rel="stylesheet" href="style.css"></head>
 <body><script src="config.js"></script><script src="common.js"></script><script>document.body.prepend(nav("police.html"))</script>
 <main class="grid">
   <section>
     <div class="card"><label>My junction <select id="junction"></select></label>
-      <p class="muted">You are alerted when an ambulance is about 90 seconds from this junction.</p></div>
+      <p class="muted">You hear an alert when an ambulance is about 90 seconds from this junction. Keep this screen open.</p></div>
     <div id="alerts"></div>
     <div class="card"><h2>Report a road</h2>
-      <p class="muted">Pick a road on the map, then report it. A blocked road is removed from routing until you clear it.</p>
+      <p class="muted">Click a road on the map, then say what is wrong. Ambulances are routed around it until you clear it.</p>
       <div class="row"><b id="seg">No road picked</b></div>
       <div class="row">
         <button class="danger" data-kind="accident">Accident</button><button class="danger" data-kind="block">Road block</button>
         <button class="danger" data-kind="flooding">Flooding</button><button class="danger" data-kind="procession">Procession</button>
         <button class="ok" data-kind="clear">Clear</button>
       </div></div>
-    <div class="card"><h2>Active emergency trips</h2><div id="trips" class="muted"></div></div>
+    <div class="card"><h2>Ambulances on the move</h2><div id="trips" class="muted"></div></div>
   </section>
   <section class="mapbox"><div id="map"></div><div id="legend"></div></section>
 </main>
@@ -33,9 +34,9 @@ async function init() {
   map = new CityMap($("#map"), net, { onSegment: (sid) => { seg = sid; $("#seg").textContent = `Road ${sid}`; } });
   $("#legend").append(legend());
   document.querySelectorAll("button[data-kind]").forEach((b) => b.onclick = async () => {
-    if (!seg) return alert("Pick a road on the map first.");
+    if (!seg) { $("#seg").textContent = "Click a road on the map first."; return; }
     await api("/api/reports", { segment: seg, kind: b.dataset.kind, by: `police ${sel.value}` });
-    $("#seg").textContent = `${b.dataset.kind} reported on ${seg}`;
+    $("#seg").textContent = `Reported: ${b.dataset.kind} on road ${seg}`;
   });
   connect();
   setInterval(refresh, 1000);
@@ -57,8 +58,8 @@ function drawAlerts() {
   box.innerHTML = "";
   for (const a of received.slice(0, 4)) {
     const left = Math.max(0, a.eta_s - ((Date.now() - a.at) / 1000) * (window.simSpeed || 1));
-    box.append(h("div", { class: "alert-box police" }, `🚨 ${a.message}`,
-      h("div", { class: "muted" }, `Ambulance ${a.emergency.ambulance ? a.emergency.ambulance.vehicle_no : ""} · about ${Math.round(left)} s left`)));
+    box.append(h("div", { class: "alert-box police", role: "alert" }, a.message,
+      h("div", { class: "muted" }, `Ambulance ${a.emergency.ambulance ? a.emergency.ambulance.vehicle_no : ""}, about ${Math.round(left)} s away`)));
   }
 }
 async function refresh() {
@@ -67,9 +68,10 @@ async function refresh() {
   map.setTraffic(st.traffic);
   const trips = st.emergencies.filter((e) => e.ambulance && ["assigned", "on_the_way", "to_hospital"].includes(e.status));
   for (const e of trips) map.marker("a" + e.id, "ambulance", e.ambulance.pos, e.ambulance.vehicle_no.slice(-4));
-  map.setRoutes(trips.map((e) => ({ points: e.route ? e.route.points : [], color: "#e03131" })));
+  map.setRoutes(trips.map((e) => ({ points: e.route ? e.route.points : [], color: "#d7192f" })));
   map.sweep();
-  $("#trips").textContent = trips.length ? trips.map((e) => `${e.id}: ${e.ambulance.vehicle_no}, ETA ${fmtEta(e.eta_s)}`).join(" · ") : "None";
+  $("#trips").innerHTML = "";
+  $("#trips").append(...(trips.length ? trips.map((e) => h("div", {}, `${e.id}: ${e.ambulance.vehicle_no}, arrives in ${fmtEta(e.eta_s)}`)) : ["None right now."]));
   drawAlerts();
 }
 init();

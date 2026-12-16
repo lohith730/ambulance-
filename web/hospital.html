@@ -1,16 +1,18 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Hospital dashboard – Smart Ambulance</title><link rel="stylesheet" href="style.css"></head>
+<meta name="theme-color" content="#0e2a47"><title>Hospital dashboard – Smart Ambulance</title>
+<link rel="preload" href="fonts/archivo-latin.woff2" as="font" type="font/woff2" crossorigin><link rel="stylesheet" href="style.css"></head>
 <body><script src="config.js"></script><script src="common.js"></script><script>document.body.prepend(nav("hospital.html"))</script>
-<main>
-  <div class="card"><div class="row">
+<main style="max-width:1100px">
+  <div class="card"><div class="row" style="margin-top:0">
     <label>Hospital <select id="hsp"></select></label>
     <label>Free beds <input id="beds" type="number" min="0" style="width:80px"></label>
     <label>Typical wait (min) <input id="wait" type="number" min="0" style="width:80px"></label>
     <button class="primary" id="saveBeds">Update</button>
     <span class="muted" id="bedsInfo"></span>
   </div>
-  <p class="muted">Unanswered requests are accepted automatically after 45 s in this simulation. In the pilot, staff accept or decline here.</p></div>
+  <p class="muted">In this test an unanswered request is accepted by itself after 45 seconds. In real use, staff accept or decline here.</p></div>
+  <h2 class="rail-h">Patients on the way</h2>
   <div id="incoming"></div>
 </main>
 <script>
@@ -44,7 +46,7 @@ async function loadBeds(fill) {
   const st = await api("/api/state");
   const me = st.hospitals.find((x) => x.id === hid);
   if (fill) { $("#beds").value = me.free_beds; $("#wait").value = Math.round(me.waiting_s / 60); }
-  $("#bedsInfo").textContent = `Last updated ${fmtTime(me.beds_updated)} · specialties: ${me.specialties.join(", ")}`;
+  $("#bedsInfo").textContent = `Beds last updated ${fmtTime(me.beds_updated)}. Specialties: ${me.specialties.join(", ")}.`;
   return st;
 }
 async function refresh() {
@@ -52,16 +54,18 @@ async function refresh() {
   const mine = st.emergencies.filter((e) => e.hospital === hid && !["closed"].includes(e.status));
   const box = $("#incoming");
   box.innerHTML = "";
-  if (!mine.length) box.append(h("div", { class: "card" }, h("p", { class: "muted" }, "No ambulances coming to this hospital.")));
+  if (!mine.length) box.append(h("div", { class: "card" }, h("p", { class: "muted" }, "No ambulances are coming here. A pre-alert appears here, with a sound, when the dispatcher picks this hospital.")));
   for (const e of mine) {
     const p = e.profile;
-    const card = h("div", { class: "card" },
-      h("div", { class: "row" }, h("h2", { style: "margin:0" }, e.id), h("span", { class: `pill ${e.priority}` }, e.priority),
-        h("span", { class: "pill" }, e.status.replace(/_/g, " ")), h("span", { class: "pill" }, e.hospital_status),
-        h("b", {}, e.status === "to_hospital" ? `ETA ${fmtEta(e.eta_s)}` : e.status === "reached" ? "Arrived" : "Ambulance still going to patient")),
+    const card = h("div", { class: `card emg-card pri-${e.priority}` },
+      h("div", { class: "row", style: "margin-top:0;justify-content:space-between" },
+        h("div", { class: "row", style: "margin:0" }, h("h2", { style: "margin:0" }, e.id), h("span", { class: `pill ${e.priority}` }, e.priority),
+          h("span", { class: "pill" }, e.status.replace(/_/g, " ")), h("span", { class: "pill" }, `request ${e.hospital_status}`)),
+        e.status === "to_hospital" ? h("div", { class: "num", style: "font-size:40px;line-height:1" }, fmtEta(e.eta_s))
+          : h("b", {}, e.status === "reached" ? "Arrived" : "Ambulance still going to the patient")),
       h("div", { class: "kv" },
-        h("b", {}, "Needs"), `${e.specialty} · ${e.needs}`,
-        h("b", {}, "Patient"), p ? `${p.name} · ${p.blood_group}` : "No profile shared",
+        h("b", {}, "Needs"), `${e.specialty}, ${e.needs}`,
+        h("b", {}, "Patient"), p ? `${p.name}, blood group ${p.blood_group}` : "No profile shared",
         p && h("b", {}, "Allergies"), p && (p.allergies || "none recorded"),
         p && h("b", {}, "Conditions"), p && p.conditions,
         p && h("b", {}, "Medicines"), p && p.medicines,
@@ -69,7 +73,7 @@ async function refresh() {
     if (e.hospital_status === "requested")
       card.append(h("div", { class: "row" },
         h("button", { class: "ok", onclick: () => api(`/api/hospitals/${hid}/accept/${e.id}`, {}).then(refresh) }, "Accept patient"),
-        h("button", { class: "danger", onclick: () => api(`/api/hospitals/${hid}/decline/${e.id}`, {}).then(refresh) }, "Decline (no bed / specialist)")));
+        h("button", { class: "danger", onclick: () => api(`/api/hospitals/${hid}/decline/${e.id}`, {}).then(refresh) }, "Decline: no bed or specialist")));
     if (e.vitals.length) {
       card.append(h("h3", {}, "Vitals from the ambulance"), h("table", { class: "vitals" },
         h("tr", {}, ...["Time", "SpO2", "Pulse", "BP", "Resp", "Temp", "Consc.", "Sugar", "ECG"].map((x) => h("th", {}, x))),

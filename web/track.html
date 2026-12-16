@@ -1,13 +1,14 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Track ambulance</title><link rel="stylesheet" href="style.css"></head>
+<meta name="theme-color" content="#0e2a47"><title>Track ambulance</title>
+<link rel="preload" href="fonts/archivo-latin.woff2" as="font" type="font/woff2" crossorigin><link rel="stylesheet" href="style.css"></head>
 <body><script src="config.js"></script><script src="common.js"></script>
 <main class="phone">
   <div class="card">
-    <div class="row" style="justify-content:space-between"><h2 style="margin:0">🚑 <span id="title"></span></h2><span id="langbox"></span></div>
+    <div class="row" style="justify-content:space-between;margin-top:0"><h2 style="margin:0;display:flex;gap:10px;align-items:center" id="titlebox"><span id="title"></span></h2><span id="langbox"></span></div>
     <div id="info"></div>
   </div>
-  <div class="mapbox" style="position:static"><div id="map"></div></div>
+  <div class="mapbox" style="position:static;margin-bottom:16px"><div id="map"></div></div>
 </main>
 <script>
 const code = new URLSearchParams(location.search).get("code");
@@ -16,6 +17,7 @@ let map, trip = null, ended = false, lastRecv = Date.now() / 1000;
 
 async function init() {
   $("#langbox").append(langPicker(draw));
+  $("#titlebox").prepend(brandMark(24));
   map = new CityMap($("#map"), await api("/api/network"), { markerScale: 2 });
   if (!code) { ended = true; draw(); return; }
   live(`/ws/track/${code}`, (m) => {
@@ -31,18 +33,20 @@ function draw() {
   const info = $("#info");
   info.innerHTML = "";
   if (ended && !trip) { info.append(h("p", {}, t("ended"))); return; }
-  if (!trip) { info.append(h("p", { class: "muted" }, "Connecting…")); return; }
+  if (!trip) { info.append(h("p", { class: "muted" }, "Connecting to the ambulance. If the server was asleep this takes about a minute.")); return; }
   const idx = STEPS.indexOf(trip.status);
   info.append(
-    h("div", { class: "big-eta" }, trip.eta_s && trip.status !== "arrived" ? fmtEta(trip.eta_s) : t("st_" + trip.status)),
-    h("div", { class: "muted" }, trip.status === "to_hospital" && trip.hospital ? `${t("eta")} · ${trip.hospital.name}` : t("eta")),
+    ...(trip.eta_s && trip.status !== "arrived"
+      ? [h("div", { class: "muted" }, trip.status === "to_hospital" && trip.hospital ? `${t("eta")}: ${trip.hospital.name}` : t("eta")),
+         h("div", { class: "big-eta" }, fmtEta(trip.eta_s))]
+      : [h("div", { class: "big-eta word" }, t("st_" + trip.status))]),
     h("div", { class: "steps" }, ...STEPS.map((s, i) => h("span", { class: i < idx ? "done" : i === idx ? "now" : "" }, t("st_" + s)))));
   if (trip.ambulance) {
     const age = Math.max(0, Math.round(trip.server_time - trip.ambulance.last_update + (Date.now() / 1000 - lastRecv)));
     info.append(h("div", { class: "kv" },
       h("b", {}, t("vehicle")), trip.ambulance.vehicle_no,
-      h("b", {}, t("lastUpdate")), `${age} s ${t("ago")}${age > 15 ? " ⚠️" : ""}`),
-      h("div", { class: "row" }, h("a", { class: "btn primary", href: `tel:${trip.ambulance.crew_phone}` }, `📞 ${t("callCrew")}`)));
+      h("b", {}, t("lastUpdate")), h("span", { style: age > 15 ? "color:#a10f20;font-weight:700" : "" }, `${age} s ${t("ago")}`)),
+      h("div", { class: "row" }, h("a", { class: "btn primary", href: `tel:${trip.ambulance.crew_phone}` }, t("callCrew"))));
     map.marker("amb", "ambulance", trip.ambulance.pos, "", { heading: trip.ambulance.heading });
   }
   if (ended) info.append(h("p", {}, t("ended")));

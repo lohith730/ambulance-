@@ -156,3 +156,32 @@ def test_profile_api_uses_random_ids_and_erasure():
         assert c.delete(f"/api/profiles/{pid}", headers=other).status_code == 403
         assert c.delete(f"/api/profiles/{pid}", headers=me).json() == {"deleted": pid}
         assert c.get(f"/api/profiles/{pid}", headers=staff(c, "dispatcher")).status_code == 404
+
+
+def test_postgres_reconnects_after_the_connection_drops():
+    """A pooler (Supabase) or a database restart can close the connection; the next write works."""
+    if not PG:
+        pytest.skip("set TEST_DATABASE_URL to also test PostgreSQL")
+    st = Store(PG)
+    st.set_meta("probe", 1)
+    st.conn.close()  # what a dropped connection looks like to the server
+    st.set_meta("probe", 2)
+    assert st.meta("probe") == 2
+
+
+def test_postgres_tables_have_row_level_security():
+    """Supabase's public web API key must not be able to read the tables."""
+    if not PG:
+        pytest.skip("set TEST_DATABASE_URL to also test PostgreSQL")
+    st = Store(PG)
+    rows = st._all("SELECT relname, relrowsecurity FROM pg_class WHERE relname IN "
+                   "('profiles', 'emergencies', 'alerts', 'reports', 'hospitals', 'ambulances', 'usual_speeds', 'meta')")
+    assert len(rows) == 8 and all(on for _, on in rows)
+
+
+def test_storage_kind_never_shows_the_address():
+    st = Store("sqlite:///:memory:")
+    assert st.kind == "sqlite"
+    st.url = "postgresql://postgres.abc:secret@aws-0-ap-south-1.pooler.supabase.com:5432/postgres"
+    st.pg = True
+    assert st.kind == "supabase"

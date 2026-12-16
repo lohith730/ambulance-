@@ -38,6 +38,9 @@ city there are demo accounts with the password `demo`: `dispatcher`, `hospital-H
    and the crew hears "Road ahead blocked. New route."
 6. Open **Hospital**, **Traffic police** and **Ambulance app** to see the pre-alert, vitals and junction alerts.
 
+The browser screens use the Archivo typeface (SIL Open Font License, `web/fonts/OFL.txt`),
+served from `web/fonts/`, so they need nothing from Google or another font service.
+
 ## Phone apps
 
 The Flutter patient, ambulance crew and driver apps are in [`mobile/`](mobile/README.md). They use
@@ -150,7 +153,29 @@ ambulance is now. Closed trips stay in the database as history but leave the scr
 | --- | --- |
 | not set | `server/data/ambulance.db` (SQLite, nothing to install) |
 | `sqlite:///path/file.db` | SQLite at that path |
-| `postgresql://user:password@host/dbname` | PostgreSQL; first run `pip install "psycopg[binary]"` |
+| `postgresql://user:password@host/dbname` | PostgreSQL or Supabase (see below) |
+
+### Supabase (free hosted PostgreSQL)
+
+On Render's free plan the server's disk is wiped at every restart, so without a database the
+test version forgets its trips. Supabase's free plan keeps them:
+
+1. At supabase.com, create a project. Pick the region nearest your Render server (Render's
+   default is Oregon, so "West US"). Every save travels between the two, and a far region
+   makes each one slower.
+2. In the project, click **Connect** and copy the **Session pooler** connection string. Render's
+   network cannot reach the "Direct connection" address. Put your database password in place
+   of `[YOUR-PASSWORD]`. If the password has symbols such as `@` or `#`, choose a new one made
+   of letters and digits, or URL-encode it.
+3. On Render, open the service, then **Environment**. Add `DATABASE_URL` with that string and
+   save. The server restarts and makes its tables.
+4. On the dispatcher screen, **How the test is going** should now show **Saved in: supabase**.
+
+The screens get their live updates from the server itself, so Supabase Realtime is not needed.
+The server turns on row level security for its tables with no rules. That stops Supabase's
+public API key from reading the medical data, while the server, which owns the tables, still
+can. Do not turn it off. A free Supabase project pauses after a week with no use; restore it
+from the Supabase dashboard.
 
 The tables are made on first start. The simulated demo starts fresh each time unless
 `DATABASE_URL` is set. Set it there too to try a restart: simulated time carries on from where it stopped.
