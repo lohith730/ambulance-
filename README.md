@@ -168,7 +168,9 @@ test version forgets its trips. Supabase's free plan keeps them:
    of `[YOUR-PASSWORD]`. If the password has symbols such as `@` or `#`, choose a new one made
    of letters and digits, or URL-encode it.
 3. On Render, open the service, then **Environment**. Add `DATABASE_URL` with that string and
-   save. The server restarts and makes its tables.
+   save. The server restarts and makes its tables. To make them by hand instead, paste
+   `server/db/supabase.sql` into Supabase's **SQL Editor** and run it. It is safe to run more
+   than once. (`python -m app.store sql` prints the same script.)
 4. On the dispatcher screen, **How the test is going** should now show **Saved in: supabase**.
 
 The screens get their live updates from the server itself, so Supabase Realtime is not needed.
@@ -188,6 +190,19 @@ To run the storage tests on PostgreSQL as well as SQLite:
 ```bash
 TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:5432/test python -m pytest -q tests/test_store.py
 ```
+
+## The map
+
+The screens use MapLibre GL JS (BSD-3, in `web/vendor/maplibre/`) with the free OpenFreeMap
+"positron" style, so the whole of India can be panned and zoomed with no API key. Country
+borders are hidden: maps shown in India must use the official boundary, and OpenStreetMap's
+does not match it. If the tiles cannot be reached, the screens fall back to the roads alone on a
+plain background. Icons are from Lucide (ISC licence, `web/vendor/LUCIDE-LICENSE.txt`).
+
+Routing, traffic and ambulances exist only in the area whose roads are loaded (the dashed box
+on the map). An SOS more than `SERVICE_RADIUS_M` (default 1500) metres from any junction of
+that area is refused with a message to call 108. Loading all of India's roads would need far
+more memory than the free server has; add more areas with the steps below.
 
 ## Use a real map (OpenStreetMap)
 

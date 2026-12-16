@@ -1,18 +1,20 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#0e2a47"><title>SOS – Smart Ambulance</title>
-<link rel="preload" href="fonts/archivo-latin.woff2" as="font" type="font/woff2" crossorigin><link rel="stylesheet" href="style.css"></head>
+<link rel="preload" href="fonts/archivo-latin.woff2" as="font" type="font/woff2" crossorigin><link rel="stylesheet" href="vendor/maplibre/maplibre-gl.css"><link rel="stylesheet" href="style.css">
+<script src="vendor/maplibre/maplibre-gl.js"></script><script src="icons.js"></script></head>
 <body><script src="config.js"></script><script src="common.js"></script><script>document.body.prepend(nav("sos.html"))</script>
 <main class="phone">
-  <div id="screen"></div>
-  <div class="card" id="setup">
-    <div class="row" style="justify-content:space-between;margin-top:0">
-      <label>Who needs help <select id="profile"></select></label>
-      <span id="langbox"></span>
+  <div class="backdrop" id="map"></div>
+  <div class="topbar"><span class="chip" id="langbox"></span>
+    <button class="chip" id="locate" type="button">Use my location</button></div>
+  <div class="sheet">
+    <div id="screen"></div>
+    <div class="card" id="setup">
+      <label class="field">Who needs help <select id="profile"></select></label>
+      <label class="row" style="margin-top:12px"><input type="checkbox" id="family"> <span id="familyLbl"></span></label>
+      <p class="muted" id="where">Tap the map where you are, or use your phone's location.</p>
     </div>
-    <label class="row"><input type="checkbox" id="family"> <span id="familyLbl"></span></label>
-    <p class="muted" id="where">Tap the map to show where you are. In this test the map stands in for your phone's location.</p>
-    <div id="map" style="border-radius:4px;overflow:hidden"></div>
   </div>
 </main>
 <script>
@@ -33,8 +35,19 @@ async function init() {
   sel.append(h("option", { value: "" }, "No saved profile"), ...profiles.map((p) => h("option", { value: p.id }, p.own ? `${p.name} (me)` : p.name)));
   sel.value = (profiles.find((p) => p.own) || profiles[0] || { id: "" }).id;
   const net = await api("/api/network");
-  map = new CityMap($("#map"), net, { markerScale: 2, onClick: (p) => { pos = p; showPos(); } });
-  if (navigator.geolocation) navigator.geolocation.getCurrentPosition(() => {}, () => {}); // ask permission early, like the real app
+  map = new CityMap($("#map"), net, { markerScale: 2, onClick: (p) => { pos = p; showPos(); },
+    padding: () => ({ top: 70, left: 30, right: 30, bottom: Math.min(innerHeight * 0.55, 520) }) });
+  $("#locate").prepend(icon("locate-fixed", 16));
+  $("#locate").onclick = () => {
+    if (!navigator.geolocation) { $("#where").textContent = "This browser cannot share its location. Tap the map instead."; return; }
+    $("#where").textContent = "Finding your location…";
+    navigator.geolocation.getCurrentPosition((g) => {
+      pos = [g.coords.latitude, g.coords.longitude];
+      showPos();
+      map.map && map.map.flyTo({ center: [pos[1], pos[0]], zoom: 15, duration: matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 1500 });
+    }, () => { $("#where").textContent = "Location was not shared. Tap the map where you are instead."; },
+    { enableHighAccuracy: true, timeout: 10000 });
+  };
   render();
 }
 
@@ -60,7 +73,6 @@ function startCountdown() {
   if (!pos && !$("#family").checked) {
     $("#where").textContent = "Tap the map below to show where you are, then press SOS again.";
     $("#where").className = "note";
-    $("#map").scrollIntoView({ behavior: "smooth", block: "center" });
     return;
   }
   let n = 5;

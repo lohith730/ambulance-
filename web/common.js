@@ -99,7 +99,7 @@ function showWho() {
   if (!s || !n || s.role === "driver") return;
   n.querySelector(".who")?.remove();
   n.append(h("span", { class: "who" }, h("span", {}, s.name || s.scope),
-    h("a", { href: "#", onclick: (ev) => { ev.preventDefault(); dropSession(); location.reload(); } }, "Sign out")));
+    h("a", { href: "#", onclick: (ev) => { ev.preventDefault(); dropSession(); location.reload(); } }, icon("log-out", 15), "Sign out")));
 }
 
 async function rawApi(path, body, method, token) {
@@ -172,6 +172,9 @@ function fmtEta(s) {
 const fmtTime = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 
 // ------------------------------------------------------------------ map
+// A real map of all of India (OpenFreeMap tiles, OpenStreetMap data) drawn with MapLibre.
+// On top: the roads this server knows, coloured by traffic, plus routes and markers.
+// Only the area with road data can be routed; the rest of India is shown for orientation.
 const SVGNS = "http://www.w3.org/2000/svg";
 const svg = (tag, attrs = {}) => {
   const el = document.createElementNS(SVGNS, tag);
@@ -180,187 +183,250 @@ const svg = (tag, attrs = {}) => {
 };
 
 const TRAFFIC_COLORS = { clear: "#1a8a66", slow: "#f0a202", jammed: "#d7192f", blocked: "#0e2a47" };
-const ROAD_COLOR = "#c9d1cb";
+const ROAD_COLOR = "#9aa8a0";
+const MAP_STYLE = "https://tiles.openfreemap.org/styles/positron";
+const INDIA = [[68.0, 6.5], [97.5, 35.7]];  // [west, south], [east, north]
+const reducedMotion = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+// Fetch the base map style once. International borders are left out: maps shown in India must
+// use the official boundary, which OpenStreetMap does not. If the tiles cannot be reached the
+// map still works, on a plain background, with our own roads.
+let styleCache = null;
+function baseStyle() {
+  if (!styleCache) {
+    const plain = { version: 8, sources: {}, layers: [{ id: "background", type: "background", paint: { "background-color": "#eef1ec" } }] };
+    const timeout = new Promise((res) => setTimeout(() => res(plain), 7000));
+    const load = fetch(MAP_STYLE).then((r) => r.ok ? r.json() : plain).then((s) => {
+      if (s.layers) s.layers = s.layers.filter((l) => !["boundary_2", "boundary_disputed"].includes(l.id));
+      return s;
+    }).catch(() => plain);
+    styleCache = Promise.race([load, timeout]);
+  }
+  return styleCache;
+}
 
 class CityMap {
   constructor(container, network, opts = {}) {
     this.net = network;
     this.opts = opts;
-    const lats = network.junctions.map((j) => j.pos[0]);
-    const lngs = network.junctions.map((j) => j.pos[1]);
-    this.b = { minLat: Math.min(...lats), maxLat: Math.max(...lats), minLng: Math.min(...lngs), maxLng: Math.max(...lngs) };
-    // Same scale both ways so real streets keep their shape.
-    this.kx = Math.cos(((this.b.minLat + this.b.maxLat) / 2) * Math.PI / 180);
-    const spanX = (this.b.maxLng - this.b.minLng) * this.kx || 1e-6, spanY = (this.b.maxLat - this.b.minLat) || 1e-6;
-    this.pad = 50;
-    this.scale = 900 / Math.max(spanX, spanY);
-    this.W = spanX * this.scale + 2 * this.pad;
-    this.H = spanY * this.scale + 2 * this.pad;
-    const dense = network.segments.length > 400;
-    this.root = svg("svg", { class: "citymap", viewBox: `0 0 ${this.W} ${this.H}`, preserveAspectRatio: "xMidYMid meet" });
-    container.innerHTML = "";
-    container.append(this.root);
-    this.layers = {};
-    for (const name of ["roads", "route", "junctions", "places", "cars", "vehicles", "top"]) {
-      this.layers[name] = svg("g");
-      this.root.append(this.layers[name]);
-    }
-    this.jpos = Object.fromEntries(network.junctions.map((j) => [j.id, j.pos]));
-    this.segEls = {};
-    for (const s of network.segments) {
-      const pts = (s.points && s.points.length >= 2 ? s.points : [this.jpos[s.start], this.jpos[s.end]]).map((p) => this.xy(p));
-      // Shift each road to its left-hand side (Indian roads) so both directions show.
-      const off = dense ? (s.main ? 2.2 : 1.4) : 4;
-      const shifted = pts.map((p, i) => {
-        const a = pts[Math.max(0, i - 1)], b = pts[Math.min(pts.length - 1, i + 1)];
-        const dx = b[0] - a[0], dy = b[1] - a[1], len = Math.hypot(dx, dy) || 1;
-        return [p[0] + (dy / len) * off, p[1] - (dx / len) * off];
-      });
-      const width = dense ? (s.main ? 3.5 : 2) : (s.main || s.free_flow >= 50 ? 6 : 4);
-      const line = svg("polyline", {
-        points: shifted.map((p) => p.map((v) => v.toFixed(1)).join(",")).join(" "), fill: "none",
-        stroke: opts.roadColor || ROAD_COLOR, "stroke-width": opts.roadWidth ? width * opts.roadWidth : width, "stroke-linecap": "round", "stroke-linejoin": "round", class: "seg",
-      });
-      line.dataset.id = s.id;
-      line.dataset.road = s.road || "";
-      const title = svg("title");
-      title.textContent = s.road ? `${s.road} (${s.id})` : s.id;
-      line.append(title);
-      if (opts.onSegment) line.addEventListener("click", (ev) => { ev.stopPropagation(); opts.onSegment(s.id); });
-      this.segEls[s.id] = line;
-      this.layers.roads.append(line);
-    }
-    for (const j of network.junctions) {
-      const [x, y] = this.xy(j.pos);
-      if (j.police) {
-        const g = svg("g", { class: "police" });
-        g.append(svg("circle", { cx: x, cy: y, r: 11, fill: "#f0a202", stroke: "#fff", "stroke-width": 2 }));
-        const t = svg("text", { x, y: y + 5, "text-anchor": "middle", "font-size": 14, "font-weight": 800, fill: "#0e2a47" });
-        t.textContent = "P";
-        g.append(t);
-        const title = svg("title");
-        title.textContent = `${j.name} (police post)`;
-        g.append(title);
-        this.layers.junctions.append(g);
-      } else if (!dense) {
-        this.layers.junctions.append(svg("circle", { cx: x, cy: y, r: 4, fill: "#aab4ad" }));
-      }
-    }
-    if (network.name && network.name !== "Simulated grid") {
-      const credit = svg("text", { x: this.W - 8, y: this.H - 8, "text-anchor": "end", "font-size": 14, fill: "#56636b" });
-      credit.textContent = "Map data © OpenStreetMap contributors";
-      this.layers.top.append(credit);
-    }
-    if (opts.onClick) {
-      this.root.addEventListener("click", (ev) => opts.onClick(this.latlng(ev)));
-      this.root.style.cursor = "crosshair";
-    }
+    const lats = network.junctions.map((j) => j.pos[0]), lngs = network.junctions.map((j) => j.pos[1]);
+    this.bounds = [[Math.min(...lngs), Math.min(...lats)], [Math.max(...lngs), Math.max(...lats)]];
+    this.status = {};
+    this.info = {};
+    this.traffic = null;
+    this.routes = [];
     this.markers = {};
-    this.anim = {};
+    this.loaded = false;
+    container.innerHTML = "";
+    container.classList.add("map-host");
+    this.el = container;
+    baseStyle().then((style) => this.start(style));
     requestAnimationFrame(() => this.animate());
   }
 
-  xy([lat, lng]) {
-    return [this.pad + (lng - this.b.minLng) * this.kx * this.scale, this.pad + (this.b.maxLat - lat) * this.scale];
+  padding() {
+    const p = typeof this.opts.padding === "function" ? this.opts.padding() : this.opts.padding;
+    return p ?? 40;
   }
 
-  latlng(ev) {
-    const pt = this.root.createSVGPoint();
-    pt.x = ev.clientX; pt.y = ev.clientY;
-    const p = pt.matrixTransform(this.root.getScreenCTM().inverse());
-    return [this.b.maxLat - (p.y - this.pad) / this.scale, this.b.minLng + (p.x - this.pad) / (this.kx * this.scale)];
+  start(style) {
+    const india = this.opts.fromIndia;
+    this.map = new maplibregl.Map({
+      container: this.el, style, attributionControl: false,
+      bounds: india ? INDIA : this.bounds, fitBoundsOptions: { padding: this.padding() },
+      minZoom: 3, maxZoom: 19, dragRotate: false, pitchWithRotate: false,
+      cooperativeGestures: !!this.opts.cooperative,
+    });
+    this.map.touchZoomRotate.disableRotation();
+    this.map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "bottom-right");
+    this.map.addControl(new maplibregl.AttributionControl({ compact: true, customAttribution: "Roads © OpenStreetMap contributors" }));
+    this.map.on("load", () => this.onLoad());
+  }
+
+  onLoad() {
+    const m = this.map;
+    const roads = {
+      type: "FeatureCollection",
+      features: this.net.segments.map((s) => ({
+        type: "Feature",
+        properties: { sid: s.id, main: !!(s.main || s.free_flow >= 50), road: s.road || "" },
+        geometry: { type: "LineString", coordinates: (s.points && s.points.length >= 2 ? s.points :
+          [this.net.junctions.find((j) => j.id === s.start).pos, this.net.junctions.find((j) => j.id === s.end).pos]).map(([la, ln]) => [ln, la]) },
+      })),
+    };
+    const [[w, so], [e, n]] = this.bounds, pad = 0.004;
+    m.addSource("area", { type: "geojson", data: { type: "Feature", properties: {},
+      geometry: { type: "LineString", coordinates: [[w - pad, so - pad], [e + pad, so - pad], [e + pad, n + pad], [w - pad, n + pad], [w - pad, so - pad]] } } });
+    m.addLayer({ id: "area", type: "line", source: "area",
+      paint: { "line-color": "#0e2a47", "line-width": 1.5, "line-dasharray": [3, 2], "line-opacity": ["interpolate", ["linear"], ["zoom"], 10, 0.9, 14, 0.35] } });
+    m.addSource("roads", { type: "geojson", data: roads, promoteId: "sid" });
+    const base = this.opts.roadColor || ROAD_COLOR;
+    m.addLayer({
+      id: "roads", type: "line", source: "roads", minzoom: 11,
+      layout: { "line-join": "round", "line-cap": "round" },
+      paint: {
+        "line-color": ["match", ["coalesce", ["feature-state", "status"], "none"],
+          "clear", TRAFFIC_COLORS.clear, "slow", TRAFFIC_COLORS.slow, "jammed", TRAFFIC_COLORS.jammed, "blocked", TRAFFIC_COLORS.blocked, base],
+        "line-width": ["interpolate", ["linear"], ["zoom"], 12, ["case", ["get", "main"], 1.6, 0.8], 15, ["case", ["get", "main"], 4, 2.2], 18, ["case", ["get", "main"], 10, 6]],
+        // Each direction is its own segment; shift it to its left-hand side (India drives on the left).
+        "line-offset": ["interpolate", ["linear"], ["zoom"], 12, -0.6, 15, -1.8, 18, -5],
+        "line-opacity": 0.92,
+      },
+    });
+    m.addSource("routes", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
+    m.addLayer({ id: "routes-casing", type: "line", source: "routes", layout: { "line-join": "round", "line-cap": "round" },
+      paint: { "line-color": "#ffffff", "line-width": ["interpolate", ["linear"], ["zoom"], 12, 6, 17, 16], "line-opacity": 0.85 } });
+    m.addLayer({ id: "routes", type: "line", source: "routes", layout: { "line-join": "round", "line-cap": "round" },
+      paint: { "line-color": ["get", "color"], "line-width": ["interpolate", ["linear"], ["zoom"], 12, 3, 17, 9], "line-opacity": ["get", "opacity"] } });
+
+    for (const j of this.net.junctions.filter((x) => x.police)) {
+      const el = h("div", { class: "mk mk-police", title: `${j.name} (police post)` }, icon("shield", 13));
+      new maplibregl.Marker({ element: el }).setLngLat([j.pos[1], j.pos[0]]).addTo(m);
+    }
+
+    // Hover a road: its speed and where the number came from.
+    const tip = new maplibregl.Popup({ closeButton: false, closeOnClick: false, className: "road-tip", offset: 10 });
+    m.on("mousemove", "roads", (ev) => {
+      const f = ev.features[0];
+      m.getCanvas().style.cursor = this.opts.onSegment ? "pointer" : "";
+      tip.setLngLat(ev.lngLat).setHTML("").addTo(m);
+      tip.getElement().querySelector(".maplibregl-popup-content").replaceChildren(this.roadInfo(f.properties.sid, f.properties.road));
+    });
+    m.on("mouseleave", "roads", () => { m.getCanvas().style.cursor = this.opts.onClick ? "crosshair" : ""; tip.remove(); });
+    if (this.opts.onClick) m.getCanvas().style.cursor = "crosshair";
+    m.on("click", (ev) => {
+      if (this.markerClicked) { this.markerClicked = false; return; }
+      const wants = this.opts.onSegment && (!this.opts.wantsSegment || this.opts.wantsSegment());
+      if (wants) {
+        const p = ev.point;
+        const hit = m.queryRenderedFeatures([[p.x - 6, p.y - 6], [p.x + 6, p.y + 6]], { layers: ["roads"] });
+        if (hit.length) return this.opts.onSegment(hit[0].properties.sid);
+      }
+      if (this.opts.onClick) this.opts.onClick([ev.lngLat.lat, ev.lngLat.lng]);
+    });
+
+    this.loaded = true;
+    for (const mk of Object.values(this.markers)) mk.marker.addTo(m);
+    if (this.traffic) this.setTraffic(this.traffic);
+    this.setRoutes(this.routes);
+    if (this.opts.fromIndia) {
+      // Show the whole country first, then fly to the test area once its tiles have drawn (3 s at most).
+      let flown = false;
+      const go = () => { if (flown) return; flown = true;
+        m.fitBounds(this.bounds, { padding: this.padding(), duration: reducedMotion() ? 0 : 5500, essential: false }); };
+      if (reducedMotion()) go();
+      else { m.once("idle", () => setTimeout(go, 1200)); setTimeout(go, 3000); }
+    }
+    this.opts.onReady && this.opts.onReady(this);
+  }
+
+  roadInfo(sid, road) {
+    const t = this.info[sid];
+    return h("div", {}, h("b", {}, road || "Unnamed road"),
+      t ? h("div", {}, `${Math.round(t.v)} km/h, ${t.status}`) : null,
+      t ? h("div", { class: "muted" }, `From ${t.src}${t.n ? `, ${t.n} vehicles` : ""}`) : null,
+      h("div", { class: "muted" }, sid));
   }
 
   setTraffic(traffic) {
+    this.traffic = traffic;
+    if (!this.loaded) return;
     for (const [sid, t] of Object.entries(traffic)) {
-      const el = this.segEls[sid];
-      if (!el) continue;
-      el.setAttribute("stroke", TRAFFIC_COLORS[t.status] || ROAD_COLOR);
-      el.querySelector("title").textContent = `${el.dataset.road ? el.dataset.road + " · " : ""}${t.v} km/h, ${t.status} (from ${t.src}${t.n ? `, ${t.n} vehicles` : ""}) · ${sid}`;
-      el.setAttribute("stroke-dasharray", t.status === "blocked" ? "6 6" : "");
+      this.info[sid] = t;
+      if (this.status[sid] !== t.status) {
+        this.status[sid] = t.status;
+        this.map.setFeatureState({ source: "roads", id: sid }, { status: t.status });
+      }
     }
   }
 
   setRoutes(routes) {
-    this.layers.route.innerHTML = "";
-    for (const r of routes) {
-      if (!r.points || r.points.length < 2) continue;
-      const pts = r.points.map((p) => this.xy(p).join(",")).join(" ");
-      this.layers.route.append(svg("polyline", { points: pts, fill: "none", stroke: r.color || "#2f6db5",
-        "stroke-width": 14, "stroke-opacity": 0.28, "stroke-linejoin": "round", "stroke-linecap": "round" }));
-    }
+    this.routes = routes;
+    if (!this.loaded) return;
+    this.map.getSource("routes").setData({ type: "FeatureCollection", features: routes
+      .filter((r) => r.points && r.points.length >= 2)
+      .map((r) => ({ type: "Feature", properties: { color: r.color || "#2f6db5", opacity: r.opacity ?? 0.9 },
+        geometry: { type: "LineString", coordinates: r.points.map(([la, ln]) => [ln, la]) } })) });
   }
 
-  // Generic marker. kind: ambulance, patient, hospital, car, me
+  // Show the whole route (or any points) with the panel's padding.
+  frame(points) {
+    if (!this.loaded || !points || points.length < 2) return;
+    const lngs = points.map((p) => p[1]), lats = points.map((p) => p[0]);
+    this.map.fitBounds([[Math.min(...lngs), Math.min(...lats)], [Math.max(...lngs), Math.max(...lats)]],
+      { padding: this.padding(), maxZoom: 16, duration: reducedMotion() ? 0 : 800 });
+  }
+
+  // kind: ambulance, patient, hospital, car, me
   marker(id, kind, pos, label, extra = {}) {
-    let m = this.markers[id];
-    const layer = kind === "car" ? "cars" : kind === "ambulance" || kind === "me" ? "vehicles" : "places";
-    if (!m) {
-      m = svg("g", { class: `mk mk-${kind}` });
-      if (kind === "ambulance") {
-        m.append(svg("rect", { x: -16, y: -11, width: 32, height: 22, rx: 5, fill: "#fff", stroke: "#d7192f", "stroke-width": 3 }));
-        m.append(svg("path", { d: "M-3,-7h6v4h4v6h-4v4h-6v-4h-4v-6h4z", fill: "#d7192f" }));
-      } else if (kind === "patient") {
-        m.append(svg("circle", { r: 16, fill: "#d7192f", "fill-opacity": 0.22 }));
-        m.append(svg("circle", { r: 8, fill: "#d7192f", stroke: "#fff", "stroke-width": 2 }));
-      } else if (kind === "hospital") {
-        m.append(svg("rect", { x: -14, y: -14, width: 28, height: 28, rx: 6, fill: "#0e2a47" }));
-        m.append(svg("path", { d: "M-3,-9h6v6h6v6h-6v6h-6v-6h-6v-6h6z", fill: "#fff" }));
-      } else if (kind === "me") {
-        m.append(svg("circle", { r: 11, fill: "#2f6db5", stroke: "#fff", "stroke-width": 3 }));
-        m.append(svg("path", { d: "M0,-20 L6,-10 L-6,-10z", fill: "#2f6db5", class: "arrow" }));
-      } else {
-        m.append(svg("circle", { r: extra.parked ? 3 : 4, fill: extra.parked ? "#aab4ad" : "#56636b", "fill-opacity": 0.75 }));
-      }
-      if (label) {
-        // Hospital names go below the icon, so an ambulance parked there does not cover them.
-        const t = svg("text", { y: kind === "car" ? -8 : kind === "hospital" ? 32 : -20, "text-anchor": "middle", "font-size": 15, class: "mk-label" });
-        t.textContent = label;
-        m.append(t);
-      }
-      if (extra.onClick) m.addEventListener("click", (ev) => { ev.stopPropagation(); extra.onClick(); });
-      this.layers[layer].append(m);
-      this.markers[id] = m;
-      this.anim[id] = { from: this.xy(pos), to: this.xy(pos), t0: performance.now(), dur: 1 };
+    let mk = this.markers[id];
+    const ll = [pos[1], pos[0]];
+    if (!mk) {
+      const big = this.opts.markerScale > 1 ? " big" : "";
+      let el;
+      if (kind === "ambulance") el = h("div", { class: `mk mk-amb${big}` }, h("span", { class: "badge" }, icon("ambulance", 16)));
+      else if (kind === "hospital") el = h("div", { class: `mk mk-hsp${big}` }, h("span", { class: "badge" }, icon("hospital", 16)));
+      else if (kind === "patient") el = h("div", { class: `mk mk-pt${big}` }, h("span", { class: "ring" }), h("span", { class: "core" }));
+      else if (kind === "me") el = h("div", { class: `mk mk-me${big}` }, h("span", { class: "arrow" }), h("span", { class: "core" }));
+      else el = h("div", { class: `mk mk-car${extra.parked ? " parked" : ""}` });
+      if (label) el.append(h("span", { class: "mk-label" }, label));
+      if (extra.onClick) el.addEventListener("click", (ev) => { ev.stopPropagation(); this.markerClicked = true; extra.onClick(); });
+      const marker = new maplibregl.Marker({ element: el, anchor: "center" }).setLngLat(ll);
+      if (this.loaded) marker.addTo(this.map);
+      mk = this.markers[id] = { marker, el, kind, from: ll, to: ll, t0: 0, dur: 1, label };
     }
-    const to = this.xy(pos);
-    const a = this.anim[id];
-    const now = performance.now();
-    const cur = this.current(a, now);
-    // Move smoothly between updates instead of jumping.
-    this.anim[id] = { from: cur, to, t0: now, dur: kind === "ambulance" || kind === "car" || kind === "me" ? 900 : 1 };
-    if (extra.heading != null) m.dataset.heading = extra.heading;
-    m.dataset.seen = "1";
-    return m;
+    if (label && mk.label !== label) {
+      mk.label = label;
+      const lab = mk.el.querySelector(".mk-label");
+      if (lab) lab.textContent = label;
+    }
+    if (mk.to[0] !== ll[0] || mk.to[1] !== ll[1]) {
+      const now = performance.now();
+      mk.from = this.current(mk, now);
+      mk.to = ll;
+      mk.t0 = now;
+      mk.dur = ["ambulance", "car", "me"].includes(kind) && !reducedMotion() ? 900 : 1;  // glide, don't jump
+    }
+    if (extra.heading != null && kind === "me") mk.el.querySelector(".arrow").style.transform = `rotate(${extra.heading}deg)`;
+    mk.seen = true;
+    return mk.el;
   }
 
-  current(a, now) {
-    const f = Math.min(1, (now - a.t0) / a.dur);
-    return [a.from[0] + (a.to[0] - a.from[0]) * f, a.from[1] + (a.to[1] - a.from[1]) * f];
+  current(mk, now) {
+    const f = Math.min(1, (now - mk.t0) / mk.dur);
+    return [mk.from[0] + (mk.to[0] - mk.from[0]) * f, mk.from[1] + (mk.to[1] - mk.from[1]) * f];
   }
 
   sweep() { // remove markers not refreshed since the last sweep
-    for (const [id, m] of Object.entries(this.markers)) {
-      if (!m.dataset.seen) { m.remove(); delete this.markers[id]; delete this.anim[id]; }
-      else delete m.dataset.seen;
+    for (const [id, mk] of Object.entries(this.markers)) {
+      if (!mk.seen) { mk.marker.remove(); delete this.markers[id]; } else mk.seen = false;
     }
   }
 
   animate() {
     const now = performance.now();
-    for (const [id, m] of Object.entries(this.markers)) {
-      const [x, y] = this.current(this.anim[id], now);
-      const rot = m.dataset.heading != null && m.classList.contains("mk-me") ? ` rotate(${m.dataset.heading})` : "";
-      m.setAttribute("transform", `translate(${x},${y}) scale(${this.opts.markerScale || 1})${rot}`);
+    for (const mk of Object.values(this.markers)) {
+      if (now - mk.t0 <= mk.dur + 50) mk.marker.setLngLat(this.current(mk, now));
     }
     requestAnimationFrame(() => this.animate());
   }
 }
 
+// Map padding that keeps the floating panel (desktop: left; phone: bottom sheet) off the action.
+function panelPadding() {
+  if (innerWidth <= 860) return { top: 60, left: 30, right: 30, bottom: Math.round(innerHeight * 0.5) };
+  return { top: 70, left: 450, right: 70, bottom: 60 };
+}
+
+function emptyState(ic, title, text) {
+  return h("div", { class: "empty", role: "status" }, icon(ic, 34), h("b", {}, title), h("div", {}, text));
+}
+
 function legend() {
-  return h("div", { class: "legend" },
-    ...Object.entries({ clear: "Clear, 70% of normal speed or more", slow: "Slow, 40–70%", jammed: "Jammed, under 40% for 2 min", blocked: "Blocked" })
-      .map(([k, v]) => h("span", {}, h("i", { style: `background:${TRAFFIC_COLORS[k]}` }), v)));
+  return h("div", { class: "legend", role: "list", "aria-label": "Road colours" },
+    ...Object.entries({ clear: "Clear", slow: "Slow", jammed: "Jammed", blocked: "Blocked" })
+      .map(([k, v]) => h("span", { role: "listitem" }, h("i", { style: `background:${TRAFFIC_COLORS[k]}` }), v)),
+    h("span", { class: "legend-area" }, h("i"), "Area with road data"));
 }
 
 // ------------------------------------------------------------ languages
@@ -432,9 +498,11 @@ function brandMark(size = 26) {
 }
 
 function nav(active) {
-  const links = [["sos.html", "Patient SOS"], ["dispatcher.html", "Dispatcher"],
-    ["ambulance.html", "Ambulance crew"], ["hospital.html", "Hospital"], ["police.html", "Traffic police"], ["driver.html", "Driver"]];
+  const links = [["sos.html", "Patient SOS", "siren"], ["dispatcher.html", "Dispatcher", "radio"],
+    ["ambulance.html", "Ambulance crew", "ambulance"], ["hospital.html", "Hospital", "hospital"],
+    ["police.html", "Traffic police", "shield"], ["driver.html", "Driver", "car"]];
   return h("nav", { class: "top", "aria-label": "Screens" },
     h("a", { class: "brand", href: "index.html" }, brandMark(), "Smart Ambulance"),
-    ...links.map(([href, label]) => h("a", { href, class: `tab ${href === active ? "on" : ""}`, "aria-current": href === active ? "page" : false }, label)));
+    ...links.map(([href, label, ic]) => h("a", { href, class: `tab ${href === active ? "on" : ""}`, "aria-current": href === active ? "page" : false, title: label },
+      icon(ic, 17), h("span", { class: "label" }, label))));
 }

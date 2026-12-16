@@ -1,24 +1,26 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#0e2a47"><title>Track ambulance</title>
-<link rel="preload" href="fonts/archivo-latin.woff2" as="font" type="font/woff2" crossorigin><link rel="stylesheet" href="style.css"></head>
+<link rel="preload" href="fonts/archivo-latin.woff2" as="font" type="font/woff2" crossorigin><link rel="stylesheet" href="vendor/maplibre/maplibre-gl.css"><link rel="stylesheet" href="style.css">
+<script src="vendor/maplibre/maplibre-gl.js"></script><script src="icons.js"></script></head>
 <body><script src="config.js"></script><script src="common.js"></script>
-<main class="phone">
-  <div class="card">
-    <div class="row" style="justify-content:space-between;margin-top:0"><h2 style="margin:0;display:flex;gap:10px;align-items:center" id="titlebox"><span id="title"></span></h2><span id="langbox"></span></div>
-    <div id="info"></div>
+<main class="phone bare">
+  <div class="backdrop" id="map"></div>
+  <div class="topbar"><span class="chip" id="titlebox"></span><span class="chip" id="langbox"></span></div>
+  <div class="sheet">
+    <div class="card"><h2 style="margin:0 0 6px" id="title"></h2><div id="info" aria-live="polite"></div></div>
   </div>
-  <div class="mapbox" style="position:static;margin-bottom:16px"><div id="map"></div></div>
 </main>
 <script>
 const code = new URLSearchParams(location.search).get("code");
 const STEPS = ["assigned", "on_the_way", "arrived", "to_hospital", "reached"];
-let map, trip = null, ended = false, lastRecv = Date.now() / 1000;
+let map, framed = null, trip = null, ended = false, lastRecv = Date.now() / 1000;
 
 async function init() {
   $("#langbox").append(langPicker(draw));
-  $("#titlebox").prepend(brandMark(24));
-  map = new CityMap($("#map"), await api("/api/network"), { markerScale: 2 });
+  $("#titlebox").append(brandMark(20), "Smart Ambulance");
+  map = new CityMap($("#map"), await api("/api/network"), { markerScale: 2,
+    padding: () => ({ top: 70, left: 30, right: 30, bottom: Math.min(innerHeight * 0.5, 440) }) });
   if (!code) { ended = true; draw(); return; }
   live(`/ws/track/${code}`, (m) => {
     lastRecv = Date.now() / 1000; // if the network drops, the age keeps counting
@@ -45,7 +47,7 @@ function draw() {
     const age = Math.max(0, Math.round(trip.server_time - trip.ambulance.last_update + (Date.now() / 1000 - lastRecv)));
     info.append(h("div", { class: "kv" },
       h("b", {}, t("vehicle")), trip.ambulance.vehicle_no,
-      h("b", {}, t("lastUpdate")), h("span", { style: age > 15 ? "color:#a10f20;font-weight:700" : "" }, `${age} s ${t("ago")}`)),
+      h("b", {}, t("lastUpdate")), h("span", { style: age > 15 ? "color:var(--signal);font-weight:700" : "" }, `${age} s ${t("ago")}`)),
       h("div", { class: "row" }, h("a", { class: "btn primary", href: `tel:${trip.ambulance.crew_phone}` }, t("callCrew"))));
     map.marker("amb", "ambulance", trip.ambulance.pos, "", { heading: trip.ambulance.heading });
   }
@@ -53,6 +55,7 @@ function draw() {
   map.marker("pt", "patient", trip.patient_pos, "");
   if (trip.hospital) map.marker("hsp", "hospital", trip.hospital.pos, shortName(trip.hospital.name));
   map.setRoutes([{ points: trip.route }]);
+  if (trip.route && trip.route.length && framed !== trip.status) { framed = trip.status; map.frame(trip.route); }
 }
 init();
 </script></body></html>

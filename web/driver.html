@@ -1,7 +1,8 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#0e2a47"><title>Driver app – Smart Ambulance</title>
-<link rel="preload" href="fonts/archivo-latin.woff2" as="font" type="font/woff2" crossorigin><link rel="stylesheet" href="style.css"></head>
+<link rel="preload" href="fonts/archivo-latin.woff2" as="font" type="font/woff2" crossorigin><link rel="stylesheet" href="vendor/maplibre/maplibre-gl.css"><link rel="stylesheet" href="style.css">
+<script src="vendor/maplibre/maplibre-gl.js"></script><script src="icons.js"></script></head>
 <body><script src="config.js"></script><script src="common.js"></script><script>document.body.prepend(nav("driver.html"))</script>
 <main class="grid">
   <section>
@@ -24,7 +25,7 @@ let did, map, pos = null, heading = 0;
 async function init() {
   did = (await signInFor(["driver"])).scope;  // anonymous id from the server
   $("#langbox").append(langPicker());
-  map = new CityMap($("#map"), await api("/api/network"), { onClick: (p) => { pos = p; send(); } });
+  map = new CityMap($("#map"), await api("/api/network"), { onClick: (p) => { pos = p; send(); }, padding: panelPadding });
   $("#heading").onchange = send;
   $("#gps").onchange = () => {
     if ($("#gps").checked && navigator.geolocation) navigator.geolocation.watchPosition((g) => {

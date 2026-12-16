@@ -211,3 +211,19 @@ def test_bad_database_url_stops_with_a_clear_message(monkeypatch):
     with pytest.raises(SystemExit) as e:
         store.from_env(simulate=True)
     assert "DATABASE_URL could not be used" in str(e.value) and "pa55" not in str(e.value)
+
+
+def test_supabase_sql_file_matches_the_server_tables():
+    from pathlib import Path
+    from app.store import schema_sql
+    assert (Path(__file__).parents[1] / "db" / "supabase.sql").read_text() == schema_sql()
+
+
+def test_supabase_sql_runs_on_postgres():
+    if not PG:
+        pytest.skip("set TEST_DATABASE_URL to also test PostgreSQL")
+    import psycopg
+    from app.store import schema_sql
+    with psycopg.connect(PG, autocommit=True) as c:
+        c.execute(schema_sql())
+        c.execute(schema_sql())  # twice: safe to rerun

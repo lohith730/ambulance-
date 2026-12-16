@@ -1,10 +1,14 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#0e2a47"><title>Dispatcher – Smart Ambulance</title>
-<link rel="preload" href="fonts/archivo-latin.woff2" as="font" type="font/woff2" crossorigin><link rel="stylesheet" href="style.css"></head>
+<link rel="preload" href="fonts/archivo-latin.woff2" as="font" type="font/woff2" crossorigin><link rel="stylesheet" href="vendor/maplibre/maplibre-gl.css"><link rel="stylesheet" href="style.css">
+<script src="vendor/maplibre/maplibre-gl.js"></script><script src="icons.js"></script></head>
 <body><script src="config.js"></script><script src="common.js"></script><script>document.body.prepend(nav("dispatcher.html"))</script>
 <main class="grid">
-  <section>
+  <section aria-label="Dispatch">
+    <div class="card">
+      <div class="stats" id="stats"></div>
+    </div>
     <div class="card">
       <h2>When I click the map</h2>
       <div class="choice" role="radiogroup" aria-label="What a click on the map does">
@@ -17,12 +21,12 @@
       <p class="muted" id="hint">Block and Clear close or reopen a road. Jam slows one down for 15 minutes. Hover a road to see its speed and where that number came from.</p>
     </div>
     <h2 class="rail-h">Emergencies <span class="pill" id="count">0</span></h2>
-    <div id="list"><p class="muted">No active emergencies.</p></div>
+    <div id="list"></div>
     <div class="card" id="detail" hidden></div>
-    <div class="card"><h2>How the test is going</h2><div id="metrics" class="kv"></div></div>
+    <div class="card"><details class="more"><summary>How the test is going</summary><div id="metrics" class="kv" style="margin-top:12px"></div></details></div>
   </section>
   <section class="mapbox"><div id="map"></div><div id="legend"></div>
-    <p class="muted" id="clock" style="padding:0 8px"></p></section>
+    <p id="clock"></p></section>
 </main>
 <script>
 let map, state, selected = null, seenSos = new Set(JSON.parse(sessionStorage.getItem("seenSos") || "[]"));
@@ -33,7 +37,7 @@ const PRI = (p) => p ? h("span", { class: `pill ${p}` }, p) : h("span", { class:
 async function init() {
   await signInFor(["dispatcher"]);
   const net = await api("/api/network");
-  map = new CityMap($("#map"), net, { onClick: onMapClick, onSegment: onSegment });
+  map = new CityMap($("#map"), net, { onClick: onMapClick, onSegment: onSegment, wantsSegment: () => mode() !== "sos", padding: panelPadding });
   $("#legend").append(legend());
   live("/ws/dispatch", (m) => { if (m.type === "sos") { refresh(); speak("New S O S"); } });
   refresh();
@@ -43,11 +47,13 @@ async function init() {
 }
 
 async function onMapClick(pos) {
-  if (mode() === "sos") {
+  if (mode() !== "sos") return;
+  try {
     const r = await api("/api/sos", { lat: pos[0], lng: pos[1], phone: "+91-99999-00000", source: "app" });
     selected = r.id;
-    refresh();
-  }
+    $("#hint").textContent = `Test SOS ${r.id} placed. Answer the call-back questions below.`;
+  } catch (e) { $("#hint").textContent = e.message; }
+  refresh();
 }
 async function onSegment(sid) {
   const m = mode();
@@ -55,7 +61,7 @@ async function onSegment(sid) {
     if (m === "block" || m === "clear") await api("/api/reports", { segment: sid, kind: m, by: "dispatcher" });
     else if (m === "jam") await api(`/api/sim/jam/${encodeURIComponent(sid)}?minutes=15`, {});
     $("#hint").textContent = m === "select" ? sid : `${m} sent for ${sid}`;
-  } catch (e) { alert(e.message); }
+  } catch (e) { $("#hint").textContent = e.message; }
   refresh();
 }
 
@@ -82,7 +88,13 @@ function renderList() {
   const items = state.emergencies.filter((e) => e.status !== "reached").sort((a, b) => b.created - a.created);
   list.innerHTML = "";
   $("#count").textContent = items.length;
-  if (!items.length) list.append(h("p", { class: "card muted" }, "No active emergencies. Press SOS in the patient screen, or choose Test SOS and click the map."));
+  if (!items.length) list.append(emptyState("siren", "No active emergencies", "Press SOS on the patient screen, or choose Test SOS and click the map."));
+  const free = state.ambulances.filter((a) => a.status === "available").length;
+  $("#stats").innerHTML = "";
+  $("#stats").append(
+    h("div", { class: `stat ${items.some((e) => e.status === "requested") ? "alarm" : ""}` }, h("b", {}, items.length), h("span", {}, "active")),
+    h("div", { class: "stat" }, h("b", {}, `${free}/${state.ambulances.length}`), h("span", {}, "ambulances free")),
+    h("div", { class: "stat" }, h("b", {}, state.hospitals.reduce((n, x) => n + x.free_beds, 0)), h("span", {}, "free beds")));
   for (const e of items) {
     const isNew = e.status === "requested" && !seenSos.has(e.id);
     const pick = () => { selected = e.id; seenSos.add(e.id); sessionStorage.setItem("seenSos", JSON.stringify([...seenSos])); refresh(); };
@@ -112,7 +124,7 @@ function triageForm(e) {
     h("p", { class: "muted" }, "If nobody answers or the case is unclear, it is treated as an emergency. Sent automatically after 90 s."));
 }
 
-let lastDetailKey = "";
+let lastDetailKey = "", lastFramed = null;
 function renderDetail() {
   const e = state.emergencies.find((x) => x.id === selected);
   const box = $("#detail");
@@ -120,6 +132,7 @@ function renderDetail() {
   // Keep the triage form stable while the dispatcher is filling it in.
   const key = e.id + e.status;
   if (e.status === "requested" && lastDetailKey === key) return;
+  if (lastFramed !== e.id && e.route) { lastFramed = e.id; map.frame(e.route.points.concat([e.pos])); }
   lastDetailKey = key;
   box.hidden = false;
   box.innerHTML = "";

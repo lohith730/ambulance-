@@ -1,7 +1,8 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#0e2a47"><title>Ambulance app – Smart Ambulance</title>
-<link rel="preload" href="fonts/archivo-latin.woff2" as="font" type="font/woff2" crossorigin><link rel="stylesheet" href="style.css"></head>
+<link rel="preload" href="fonts/archivo-latin.woff2" as="font" type="font/woff2" crossorigin><link rel="stylesheet" href="vendor/maplibre/maplibre-gl.css"><link rel="stylesheet" href="style.css">
+<script src="vendor/maplibre/maplibre-gl.js"></script><script src="icons.js"></script></head>
 <body><script src="config.js"></script><script src="common.js"></script><script>document.body.prepend(nav("ambulance.html"))</script>
 <main class="grid">
   <section>
@@ -28,7 +29,7 @@
   <section class="mapbox"><div id="map"></div><div id="legend"></div></section>
 </main>
 <script>
-let map, sock, current = null;
+let map, sock, current = null, framedLeg = null;
 async function init() {
   const me = await signInFor(["crew"]);
   const st = await api("/api/state");
@@ -37,7 +38,7 @@ async function init() {
   sel.value = me.scope;  // the crew account belongs to one ambulance
   sel.disabled = true;
   sel.onchange = () => { localStorage.setItem("amb", sel.value); connect(); };
-  map = new CityMap($("#map"), await api("/api/network"));
+  map = new CityMap($("#map"), await api("/api/network"), { padding: panelPadding });
   $("#legend").append(legend());
   $("#sendVitals").onclick = sendVitals;
   connect();
@@ -65,11 +66,13 @@ async function poll() {
   const box = $("#trip");
   box.innerHTML = "";
   $("#vitalsCard").hidden = !e;
-  if (!e) { box.append(h("h2", {}, "No trip right now"), h("p", { class: "muted" }, `Ambulance status: ${me.status}. A new trip appears here as soon as the dispatcher assigns it.`)); map.setRoutes([]); map.sweep(); return; }
+  if (!e) { box.append(emptyState("ambulance", "No trip right now", `Ambulance status: ${me.status}. A new trip appears here, with a sound, as soon as the dispatcher assigns it.`)); map.setRoutes([]); map.sweep(); return; }
   map.marker("pt", "patient", e.pos, "Patient");
   const hsp = st.hospitals.find((x) => x.id === e.hospital);
   if (hsp) map.marker("hsp", "hospital", hsp.pos, shortName(hsp.name));
-  map.setRoutes(e.route ? [{ points: e.route.points, color: "#d7192f" }] : []);
+  map.setRoutes(e.route ? [{ points: e.route.points, color: "#2f6db5" }] : []);
+  const leg = e.id + e.status;
+  if (e.route && framedLeg !== leg) { framedLeg = leg; map.frame(e.route.points); }
   map.sweep();
   const p = e.profile;
   box.append(h("div", { class: "row", style: "margin-top:0" }, h("span", { class: "id", style: "font-weight:750" }, e.id), h("span", { class: `pill ${e.priority}` }, e.priority), h("span", { class: "pill" }, e.status.replace(/_/g, " "))),

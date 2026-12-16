@@ -269,3 +269,11 @@ def test_tokens_are_hidden_in_server_logs():
     for f in logging.getLogger("uvicorn.error").filters:
         f.filter(rec)
     assert "abc.def" not in rec.getMessage() and "token=[hidden]" in rec.getMessage()
+
+
+def test_state_is_compressed_and_can_leave_out_traffic(c):
+    d = staff(c, "dispatcher")
+    full = c.get("/api/state", headers={**d, "Accept-Encoding": "gzip"})
+    assert full.headers.get("content-encoding") == "gzip" and full.json()["traffic"]
+    light = c.get("/api/state?traffic=0", headers=d).json()
+    assert light["traffic"] == {} and "hospitals" in light

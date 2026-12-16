@@ -1,9 +1,10 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#0e2a47"><title>Hospital dashboard – Smart Ambulance</title>
-<link rel="preload" href="fonts/archivo-latin.woff2" as="font" type="font/woff2" crossorigin><link rel="stylesheet" href="style.css"></head>
+<link rel="preload" href="fonts/archivo-latin.woff2" as="font" type="font/woff2" crossorigin><link rel="stylesheet" href="style.css">
+<script src="icons.js"></script></head>
 <body><script src="config.js"></script><script src="common.js"></script><script>document.body.prepend(nav("hospital.html"))</script>
-<main style="max-width:1100px">
+<main class="desk">
   <div class="card"><div class="row" style="margin-top:0">
     <label>Hospital <select id="hsp"></select></label>
     <label>Free beds <input id="beds" type="number" min="0" style="width:80px"></label>
@@ -12,14 +13,14 @@
     <span class="muted" id="bedsInfo"></span>
   </div>
   <p class="muted">In this test an unanswered request is accepted by itself after 45 seconds. In real use, staff accept or decline here.</p></div>
-  <h2 class="rail-h">Patients on the way</h2>
+  <h2 class="rail-h" id="incomingH">Patients on the way</h2>
   <div id="incoming"></div>
 </main>
 <script>
 let hid, sock;
 async function init() {
   const me = await signInFor(["hospital", "dispatcher"]);
-  const st = await api("/api/state");
+  const st = await api("/api/state?traffic=0");
   const sel = $("#hsp");
   sel.append(...st.hospitals.map((x) => h("option", { value: x.id }, x.name)));
   sel.value = localStorage.getItem("hsp") || "H1";
@@ -43,7 +44,7 @@ function start() {
   refresh();
 }
 async function loadBeds(fill) {
-  const st = await api("/api/state");
+  const st = await api("/api/state?traffic=0");
   const me = st.hospitals.find((x) => x.id === hid);
   if (fill) { $("#beds").value = me.free_beds; $("#wait").value = Math.round(me.waiting_s / 60); }
   $("#bedsInfo").textContent = `Beds last updated ${fmtTime(me.beds_updated)}. Specialties: ${me.specialties.join(", ")}.`;
@@ -54,7 +55,7 @@ async function refresh() {
   const mine = st.emergencies.filter((e) => e.hospital === hid && !["closed"].includes(e.status));
   const box = $("#incoming");
   box.innerHTML = "";
-  if (!mine.length) box.append(h("div", { class: "card" }, h("p", { class: "muted" }, "No ambulances are coming here. A pre-alert appears here, with a sound, when the dispatcher picks this hospital.")));
+  if (!mine.length) box.append(h("div", { class: "card" }, emptyState("hospital", "No ambulances are coming here", "A pre-alert appears here, with a sound, when the dispatcher picks this hospital.")));
   for (const e of mine) {
     const p = e.profile;
     const card = h("div", { class: `card emg-card pri-${e.priority}` },
