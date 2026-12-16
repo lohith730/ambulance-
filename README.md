@@ -241,7 +241,9 @@ any loaded road, the server loads that place on demand (`server/app/areas.py`):
 The server refuses an SOS, with a message to call 108, from outside India or from a place where
 OpenStreetMap has almost no roads. It answers "map service busy" (HTTP 503) when no Overpass
 server responds. `AUTO_AREAS=0` turns all of this off; it is on by default when `SIMULATE=1`.
-The phone apps in `mobile/` still show only the first area.
+The phone apps in `mobile/` do the same. The patient app starts loading a new place as soon as it
+has the phone's location. The crew app shows the roads where its ambulance is, and the driver app
+shows the roads where the car is.
 
 API: `GET /api/areas` lists the loaded places. `GET /api/network?area=R1` returns one place's
 roads. `POST /api/areas/prepare {lat, lng}` loads a place ahead of time and needs any sign-in.

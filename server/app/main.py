@@ -404,7 +404,8 @@ def list_profiles(s: Session = Depends(role("patient", "dispatcher"))):
 
 @app.get("/api/ambulances")
 def list_ambulances(_: Session = Depends(role(*STAFF))):
-    return [{"id": a.id, "vehicle_no": a.vehicle_no, "type": a.type, "status": a.status} for a in system.ambulances.values()]
+    return [{"id": a.id, "vehicle_no": a.vehicle_no, "type": a.type, "status": a.status, "pos": list(a.pos)}
+            for a in system.ambulances.values()]
 
 
 @app.get("/api/ambulances/{aid}/trip")

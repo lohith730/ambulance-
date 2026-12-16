@@ -39,7 +39,10 @@ class _DriverScreenState extends State<DriverScreen> {
         setState(() => problem = p);
         return;
       }
-      gpsSub = Gps.stream().listen((f) => fix = f);
+      gpsSub = Gps.stream().listen((f) {
+        fix = f;
+        s.netFor((f.lat, f.lng)).catchError((_) {});  // the roads where the car is, anywhere in India
+      });
     } else if (fix == null) {
       setState(() => problem = 'Tap the map to put your car on a road.');
       return;

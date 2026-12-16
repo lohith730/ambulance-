@@ -11,6 +11,11 @@ One Flutter code base for the three phone apps in the design:
 `lib/main.dart` is a single app that asks who is using the phone, handy for testing.
 Screens and voice follow the language picked in Settings: English, Telugu or Hindi.
 
+All three apps work anywhere in India. Each map shows the roads of the place the phone (or the
+ambulance) is in. When a patient is somewhere the server has no roads for yet, the app asks the
+server to load that place from OpenStreetMap as soon as it has the location: "Loading the roads
+around you" shows until it is ready, which takes up to a minute the first time.
+
 ## Run
 
 Start the server first (see the main README). Then, with Flutter 3.50 or newer:

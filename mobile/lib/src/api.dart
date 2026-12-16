@@ -39,11 +39,15 @@ class Api {
     };
   }
 
-  Future<dynamic> get(String path) async => _decode(await _client.get(_u(path), headers: _headers()).timeout(timeout));
+  /// Loading a new place's roads on the server can take up to a minute or two.
+  static const slow = Duration(seconds: 150);
 
-  Future<dynamic> post(String path, [Map<String, dynamic>? body]) async => _decode(await _client
+  Future<dynamic> get(String path, {Duration? wait}) async =>
+      _decode(await _client.get(_u(path), headers: _headers()).timeout(wait ?? timeout));
+
+  Future<dynamic> post(String path, [Map<String, dynamic>? body, Duration? wait]) async => _decode(await _client
       .post(_u(path), headers: _headers(true), body: jsonEncode(body ?? {}))
-      .timeout(timeout));
+      .timeout(wait ?? timeout));
 
   dynamic _decode(http.Response r) {
     final data = r.body.isEmpty ? null : jsonDecode(utf8.decode(r.bodyBytes));

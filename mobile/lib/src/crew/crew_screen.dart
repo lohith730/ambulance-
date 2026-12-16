@@ -35,6 +35,9 @@ class _CrewScreenState extends State<CrewScreen> {
     try {
       final list = (await s.api.get('/api/ambulances') as List).cast<Map<String, dynamic>>();
       setState(() => ambulances = list);
+      // The ambulance may be in a place loaded on demand, anywhere in India: show its roads.
+      final me = list.where((a) => a['id'] == s.session?.scope).firstOrNull;
+      if (me?['pos'] != null) s.netFor(latLngOf(me!['pos'])).catchError((_) {});
       _connect();
     } catch (e) {
       setState(() => error = '${s.t('offline')}: $e');
@@ -68,6 +71,7 @@ class _CrewScreenState extends State<CrewScreen> {
           trip = t as Map<String, dynamic>?;
           error = null;
         });
+        if (trip?['pos'] != null) s.netFor(latLngOf(trip!['pos'])).catchError((_) {});
       }
     } catch (e) {
       if (mounted) setState(() => error = '${s.t('offline')}: $e');
@@ -95,6 +99,7 @@ class _CrewScreenState extends State<CrewScreen> {
       // Every 1 to 2 seconds is enough for smooth tracking.
       if (DateTime.now().difference(_lastSent) < const Duration(milliseconds: 1500)) return;
       _lastSent = DateTime.now();
+      s.netFor((f.lat, f.lng)).catchError((_) {});
       s.api.post('/api/ambulances/${s.session?.scope}/location',
           {'lat': f.lat, 'lng': f.lng, 'heading': f.heading, 'speed_kmph': f.speedKmph}).catchError((_) => null);
     }, onError: (e) => setState(() => gpsError = '$e'));
