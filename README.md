@@ -83,6 +83,39 @@ python -m app.auth add sr-nagar --role police --scope J2_2
   sends the text. Until then, phone sign-in answers "not set up", and the app still offers Call 108.
 - The SMS gateway that forwards SOS texts must send the `X-Gateway-Key` header matching `SMS_GATEWAY_KEY`.
 
+## Keeping the record (database)
+
+With `SIMULATE=0` the server keeps everything in a database, so a restart loses nothing:
+- medical profiles;
+- every emergency with its events, triage, vitals and times;
+- alerts, road reports and hospital beds;
+- ambulance positions;
+- each road's learned usual speed by weekday and 15-minute slot, and the ambulance time factor.
+
+Driver-app positions are not kept.
+
+After a restart, open trips carry on. Tracking links keep working, ambulances stay busy, roads
+stay blocked until cleared, and trips under way get a route planned again from where the
+ambulance is now. Closed trips stay in the database as history but leave the screens.
+
+| `DATABASE_URL` | Database |
+| --- | --- |
+| not set | `server/data/ambulance.db` (SQLite, nothing to install) |
+| `sqlite:///path/file.db` | SQLite at that path |
+| `postgresql://user:password@host/dbname` | PostgreSQL; first run `pip install "psycopg[binary]"` |
+
+The tables are made on first start. The simulated demo starts fresh each time unless
+`DATABASE_URL` is set. Set it there too to try a restart: simulated time carries on from where it stopped.
+
+A patient can delete their own medical profile (`DELETE /api/profiles/{id}`). New profiles get
+random ids, so an old trip never points at someone else's profile.
+
+To run the storage tests on PostgreSQL as well as SQLite:
+
+```bash
+TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:5432/test python -m pytest -q tests/test_store.py
+```
+
 ## Use a real map (OpenStreetMap)
 
 1. Download the roads for the pilot area once (south, west, north, east). The example is about
@@ -145,7 +178,7 @@ The key needs the Routes API enabled. Restrict it to that API and keep it out of
 | Road reports (accident, block, flooding, procession) remove a road until cleared | `POST /api/reports`, `web/police.html` |
 | Ambulance time factor learned from recorded trips; prediction error vs current speed alone | `app/system.py: _segment_done`, `GET /api/metrics` |
 | Road segments of 100–500 m from a real map; map service live traffic first | `app/osm.py`, `app/city.py`, `app/live_traffic.py` |
-| Tables from "Data stored" | `server/db/schema.sql` |
+| Data stored: profiles, emergencies, vitals, alerts, reports, beds, usual speeds; SQLite or PostgreSQL; survives restarts | `app/store.py`; fuller PostGIS design in `server/db/schema.sql` |
 | Privacy: hospitals see medical details but not caller details, police see no patient data, drivers are anonymous and never see ambulances; only verified crew move an ambulance | `app/auth.py`, `app/main.py`, `tests/test_auth.py` |
 
 The thresholds (500 m, 25 m, 45°, 90 s, 60 s, 10 %, 200 m, 2 min) are constants at the top of
@@ -165,7 +198,8 @@ alert test (only the car ahead is alerted), hospital ranking and complete simula
 
 - **Map tiles.** The map screens draw the roads themselves; there is no background map image.
 - **Mappls.** Only the Google Routes traffic feed is written; a Mappls feed would plug in the same way.
-- **MQTT, Redis, Firebase push and PostgreSQL.** In-memory state and WebSockets stand in for them.
+- **MQTT, Redis and Firebase push.** WebSockets carry live updates; there is no push to a phone
+  whose app is closed, and one server process holds live state (no Redis, so no second server yet).
 - **HTTPS and an SMS provider.** Run the server behind an HTTPS proxy (tokens must not travel in
   plain text), and connect an SMS provider for patient sign-in codes.
 - **First-aid text.** The steps shown are placeholders and must be written and approved by doctors.

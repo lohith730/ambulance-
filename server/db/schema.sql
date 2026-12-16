@@ -1,5 +1,6 @@
--- PostgreSQL + PostGIS schema for a real deployment (the demo keeps the same data in memory).
--- Live ambulance positions go to Redis GEO; this database keeps the record.
+-- Fuller PostgreSQL + PostGIS design for a large deployment, with users, map geometry and
+-- per-minute speed buckets. The running server uses the simpler tables in app/store.py
+-- (SQLite or PostgreSQL), which hold the same record. Live positions would go to Redis GEO.
 CREATE EXTENSION IF NOT EXISTS postgis;
 
 CREATE TABLE users (

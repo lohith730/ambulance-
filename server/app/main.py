@@ -5,6 +5,7 @@ import asyncio
 import hmac
 import logging
 import os
+import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -15,13 +16,15 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import auth as authmod
+from . import store as storemod
 from .auth import AuthError, Session, phone_key
 from .dispatch import Triage
 from .system import System
 
 log = logging.getLogger("smart_ambulance")
 SIMULATE = os.environ.get("SIMULATE", "1") == "1"
-system = System(simulate=SIMULATE)
+store = storemod.from_env(SIMULATE)
+system = System(simulate=SIMULATE, store=store)
 auth, _warnings = authmod.from_env(demo=SIMULATE)
 for _w in _warnings:
     log.warning(_w)
@@ -40,6 +43,7 @@ async def lifespan(_app: FastAPI):
     yield
     for t in tasks:
         t.cancel()
+    system.save_fleet()  # last positions and learned values
 
 
 app = FastAPI(title="Smart Ambulance System", lifespan=lifespan)
@@ -273,12 +277,13 @@ def create_profile(p: ProfileIn, s: Session = Depends(role("patient", "dispatche
     from .system import Profile
     if s.role == "patient" and s.scope not in (phone_key(p.phone), phone_key(p.contact_phone)):
         raise HTTPException(403, "the profile's phone or emergency-contact phone must be your own number")
-    pid = f"P{len(system.profiles) + 1}"
+    # Random, never reused: a stored trip must never point at somebody else's profile.
+    pid = "P" + secrets.token_hex(5)
     while pid in system.profiles:
-        pid += "x"
+        pid = "P" + secrets.token_hex(5)
     data = p.model_dump()
     lat, lng = data.pop("lat"), data.pop("lng")
-    system.profiles[pid] = Profile(pid, home=(lat, lng) if lat is not None else None, **data)
+    system.add_profile(Profile(pid, home=(lat, lng) if lat is not None else None, **data))
     return {"id": pid}
 
 
@@ -315,6 +320,16 @@ def get_profile(pid: str, s: Session = Depends(role("patient", "dispatcher"))):
     if s.role == "patient" and not owns_profile(s, p):
         deny()
     return {**p.__dict__}
+
+
+@app.delete("/api/profiles/{pid}")
+def delete_profile(pid: str, s: Session = Depends(role("patient", "dispatcher"))):
+    """Delete a medical profile (the user's right to erasure). Open trips keep working."""
+    p = need(system.profiles, pid, "profile")
+    if s.role == "patient" and phone_key(p.phone) != s.scope:
+        raise HTTPException(403, "only the profile's own phone number can delete it")
+    system.delete_profile(pid)
+    return {"deleted": pid}
 
 
 @app.post("/api/sos")

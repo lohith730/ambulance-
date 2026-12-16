@@ -19,7 +19,7 @@ from .geo import LatLng, distance_m
 from .city import grid_city, load_city
 from .network import RoadNetwork
 from .routing import (MIN_TURN_NOTICE_M, Route, Router, divergence_distance_m, should_reroute)
-from .traffic import TrafficModel, rush_factor, travel_time_s
+from .traffic import TrafficModel, rush_factor, slot_key, travel_time_s
 
 REROUTE_EVERY_S = 60
 ON_SCENE_S = 90
@@ -141,7 +141,7 @@ class AlertRecord:
 
 
 class System:
-    def __init__(self, clock=None, seed: int = 7, simulate: bool = True, city: str | None = None):
+    def __init__(self, clock=None, seed: int = 7, simulate: bool = True, city: str | None = None, store=None):
         self.clock = clock or Clock(float(os.environ.get("SIM_SPEED", "4" if simulate else "1")))
         self.rng = random.Random(seed)
         city = city if city is not None else os.environ.get("CITY", "")
@@ -166,11 +166,18 @@ class System:
         self._last_map = -1e9
         self._last_usual = -1e9
         self.live = live_traffic.from_env(self.net, self.traffic)
+        self.store = store
+        self._last_save = -1e9
         self._seed_demo()
+        if store is not None:
+            self._restore()
 
     # ------------------------------------------------------------------ setup
     def now(self) -> float:
         return self.clock.now()
+
+    def clock_speed(self) -> float:
+        return float(getattr(self.clock, "speed", 1.0))
 
     def _seed_demo(self) -> None:
         now = self.now()
@@ -227,6 +234,107 @@ class System:
 
     def log(self, e: Emergency, text: str) -> None:
         e.events.append({"t": self.now(), "text": text})
+        self._save(e)  # every change worth logging is worth keeping
+
+    # ------------------------------------------------------------ the record
+    def _save(self, e: Emergency) -> None:
+        if self.store is not None:
+            self.store.save_emergency(self._record(e))
+
+    def _record(self, e: Emergency) -> dict:
+        return {
+            "id": e.id, "pos": list(e.pos), "created": e.created, "profile": e.profile.id if e.profile else None,
+            "caller_phone": e.caller_phone, "language": e.language, "source": e.source, "booked_by": e.booked_by,
+            "status": e.status, "priority": e.priority, "needs": e.needs, "specialty": e.specialty,
+            "triage": e.triage, "ambulance": e.ambulance, "hospital": e.hospital,
+            "hospital_status": e.hospital_status, "hospital_requested_at": e.hospital_requested_at,
+            "declined": sorted(e.declined), "ranking": e.ranking, "code": e.code,
+            "route": {"segments": e.route.segments, "junctions": e.route.junctions} if e.route else None,
+            "eta_s": e.eta_s, "vitals": e.vitals, "events": e.events, "times": e.times,
+            "scene_until": e.scene_until, "alerted_drivers": sorted(e.alerted_drivers),
+            "notified_police": sorted(e.notified_police),
+        }
+
+    def save_fleet(self) -> None:
+        """Ambulance positions and learned values; called every few seconds and at shutdown."""
+        if self.store is None:
+            return
+        self.store.save_ambulances(self.ambulances.values())
+        self.store.set_meta("ambulance_factor", self.router.ambulance_factor)
+        if self.simulate:
+            self.store.set_meta("sim_time", self.now())
+
+    def add_profile(self, p: Profile) -> None:
+        self.profiles[p.id] = p
+        self._save_profile(p)
+
+    def _save_profile(self, p: Profile) -> None:
+        if self.store is not None:
+            from .auth import phone_key
+            d = {**p.__dict__, "home": list(p.home) if p.home else None}
+            self.store.save_profile(d, phone_key(p.phone), phone_key(p.contact_phone), self.now())
+
+    def delete_profile(self, pid: str) -> None:
+        """Right to erasure: the profile goes; past trips keep only what the record needs."""
+        self.profiles.pop(pid, None)
+        if self.store is not None:
+            self.store.delete_profile(pid)
+
+    def _restore(self) -> None:
+        """Load the record after a restart and pick up trips that were under way."""
+        st = self.store
+        saved_time = st.meta("sim_time")
+        if self.simulate and saved_time and isinstance(self.clock, Clock) and saved_time > self.clock.now():
+            self.clock.sim0, self.clock.real0 = saved_time, time.time()  # simulated time never goes back
+        for d in st.profiles():
+            home = d.pop("home", None)
+            self.profiles[d["id"]] = Profile(home=tuple(home) if home else None, **d)
+        for hid, (beds, wait, upd) in st.hospitals().items():
+            if hid in self.hospitals:
+                h = self.hospitals[hid]
+                h.free_beds, h.waiting_s, h.beds_updated = beds, wait, upd
+        for aid, (lat, lng, heading, _status, upd) in st.ambulances().items():
+            if aid in self.ambulances:
+                a = self.ambulances[aid]
+                a.pos, a.heading, a.last_update, a.status = (lat, lng), heading, upd, "available"
+        for sid, wd, slot, v in st.usual():
+            if sid in self.net.segments:
+                self.traffic.usual[(sid, wd, slot)] = v
+        for sid in st.blocked_segments():
+            if sid in self.net.segments:
+                self.traffic.block(sid)
+        self.alerts = [AlertRecord(*row) for row in st.alerts()]
+        self.router.ambulance_factor = float(st.meta("ambulance_factor", self.router.ambulance_factor))
+        self._eid = st.last_emergency_number()
+        for d in st.emergencies(open_only=True):
+            self._restore_emergency(d)
+
+    def _restore_emergency(self, d: dict) -> None:
+        e = Emergency(d["id"], tuple(d["pos"]), d["created"], self.profiles.get(d["profile"]) if d["profile"] else None,
+                      d["caller_phone"], d["language"], d["source"], d["booked_by"], d["status"], d["priority"],
+                      d["needs"], d["specialty"], d["triage"], d["ambulance"], d["hospital"], d["hospital_status"],
+                      d["hospital_requested_at"], set(d["declined"]), d["ranking"], d["code"])
+        e.eta_s, e.vitals, e.events, e.times = d["eta_s"], d["vitals"], d["events"], d["times"]
+        e.scene_until = d["scene_until"]
+        e.alerted_drivers, e.notified_police = set(d["alerted_drivers"]), set(d["notified_police"])
+        now = self.now()
+        e.last_reroute_check = now
+        self.emergencies[e.id] = e
+        amb = self.ambulances.get(e.ambulance) if e.ambulance else None
+        if e.ambulance and amb is None:  # the ambulance is no longer in the fleet
+            e.ambulance, e.status = None, "waiting"
+            self.log(e, "Server restarted: the assigned ambulance is gone; waiting for another")
+            return
+        if amb and e.active:
+            amb.status = "busy"
+        r = d.get("route")
+        if r and all(sid in self.net.segments for sid in r["segments"]):
+            e.route = self.router.evaluate(r["segments"], r["junctions"], now)
+        # The ambulance kept moving while the server was down: plan again from where it is now.
+        if amb and e.status in ("assigned", "on_the_way"):
+            self._route_to(e, self.net.nearest_junction(e.pos), "Server restarted: route planned again")
+        elif amb and e.status == "to_hospital" and e.hospital in self.hospitals:
+            self._route_to(e, self.hospitals[e.hospital].junction, "Server restarted: route planned again")
 
     # ------------------------------------------------------------ ground truth
     def true_speed(self, sid: str, now: float) -> float:
@@ -371,12 +479,15 @@ class System:
         if waiting_s is not None:
             h.waiting_s = waiting_s
         h.beds_updated = self.now()
+        if self.store is not None:
+            self.store.save_hospital(h)
         return h
 
     def add_vitals(self, eid: str, readings: dict) -> dict:
         e = self.emergencies[eid]
         rec = {"t": self.now(), **readings}
         e.vitals.append(rec)
+        self._save(e)
         if e.hospital:
             self.publish(f"hospital:{e.hospital}", {"type": "vitals", "emergency": eid, "vitals": rec})
         self.publish("dispatch", {"type": "vitals", "emergency": eid, "vitals": rec})
@@ -393,6 +504,7 @@ class System:
         else:
             e.status = status
             e.times[status] = self.now()
+            self._save(e)
         self._broadcast(e)
         return e
 
@@ -407,6 +519,8 @@ class System:
             self.incidents.pop(sid, None)
         else:
             raise ValueError("kind must be block, accident, flooding, procession or clear")
+        if self.store is not None:
+            self.store.save_report(sid, kind, by, self.now())
         self.publish("dispatch", {"type": "report", "segment": sid, "kind": kind, "by": by})
         if kind != "clear":
             for e in self.emergencies.values():
@@ -553,10 +667,12 @@ class System:
         self._broadcast(e)
 
     def _send_alert(self, e: Emergency, receiver: str, kind: str, message: str, extra: dict | None = None) -> None:
-        rec = AlertRecord(len(self.alerts) + 1, e.id, receiver, kind, self.now(), message=message)
+        rec = AlertRecord((self.alerts[-1].id if self.alerts else 0) + 1, e.id, receiver, kind, self.now(), message=message)
         if self.cars.get(receiver, None) is not None and self.cars[receiver].simulated:
             rec.received = rec.sent + self.rng.uniform(0.3, 1.5)  # simulated phone delivery delay
         self.alerts.append(rec)
+        if self.store is not None:
+            self.store.save_alert(rec)
         channel = f"police:{receiver}" if kind == "police" else f"driver:{receiver}"
         payload = {"type": "alert", "alert_id": rec.id, "message": message, "sent": rec.sent, **(extra or {})}
         if kind == "police":
@@ -568,6 +684,8 @@ class System:
         for a in self.alerts:
             if a.id == alert_id and a.received is None:
                 a.received = self.now()
+                if self.store is not None:
+                    self.store.save_alert(a)
 
     # ------------------------------------------------------------- rerouting
     def check_reroute(self, e: Emergency, force: bool = False) -> bool:
@@ -662,6 +780,8 @@ class System:
                 h = self.hospitals[e.hospital]
                 h.free_beds = max(0, h.free_beds - 1)
                 h.beds_updated = now
+                if self.store is not None:
+                    self.store.save_hospital(h)
         e.eta_s = 0
         self.log(e, "Reached hospital" if status == "reached" else "Trip closed")
         self.publish(f"track:{e.code}", {"type": "ended"})
@@ -673,22 +793,32 @@ class System:
     # ----------------------------------------------------------- simulation
     def tick(self, dt: float) -> None:
         now = self.now()
+        if self.simulate:
+            self._move_cars(dt, now)
+            if not self.live and now - self._last_map >= 60:  # simulated map service: main roads, a minute late
+                self._last_map = now
+                for sid, seg in self.net.segments.items():
+                    if seg.main:
+                        self.traffic.set_map_speed(sid, self.true_speed(sid, now) * self.rng.uniform(0.9, 1.1), now)
+        # Estimate traffic and learn each road's usual speed, from real or simulated phones alike.
+        self.estimates = self.traffic.estimate_all(now)
+        if now - self._last_usual >= 300:
+            self._last_usual = now
+            learned = []
+            for sid, est in self.estimates.items():
+                if est.source == "probes":
+                    self.traffic.record_usual(sid, now, est.speed_kmph, alpha=0.05)
+                    key = (sid, *slot_key(now))
+                    learned.append((*key, self.traffic.usual[key]))
+            if self.store is not None:
+                self.store.save_usual(learned)
+        if self.store is not None and now - self._last_save >= 10 * self.clock_speed():
+            self._last_save = now
+            self.save_fleet()
         if not self.simulate:
             for e in list(self.emergencies.values()):
                 self._auto_steps(e, now)
             return
-        self._move_cars(dt, now)
-        if not self.live and now - self._last_map >= 60:  # simulated map service: main roads, a minute late
-            self._last_map = now
-            for sid, seg in self.net.segments.items():
-                if seg.main:
-                    self.traffic.set_map_speed(sid, self.true_speed(sid, now) * self.rng.uniform(0.9, 1.1), now)
-        self.estimates = self.traffic.estimate_all(now)
-        if now - self._last_usual >= 300:
-            self._last_usual = now
-            for sid, est in self.estimates.items():
-                if est.source == "probes":
-                    self.traffic.record_usual(sid, now, est.speed_kmph, alpha=0.05)
         for e in list(self.emergencies.values()):
             if e.ambulance and e.status in ("assigned", "on_the_way", "to_hospital") \
                     and not self.ambulances[e.ambulance].live_gps:

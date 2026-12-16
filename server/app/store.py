@@ -1,0 +1,237 @@
+"""Keeps the record on disk, so a server restart loses nothing.
+
+What is kept: medical profiles, every emergency with its events, triage, vitals and times,
+alerts (driver ids are anonymous), road reports, hospital beds, ambulance positions and status,
+the learned usual speed of each road by weekday and 15-minute slot, and the ambulance time factor.
+What is not kept: raw positions of driver-app phones (privacy) and simulated cars.
+
+DATABASE_URL picks the database:
+  sqlite:///data/ambulance.db        (default for real use; a file next to the server)
+  postgresql://user:pass@host/db     (needs:  pip install "psycopg[binary]")
+
+Both use the same tables and SQL. Writes are small and happen when something changes.
+"""
+from __future__ import annotations
+
+import json
+import os
+import threading
+from pathlib import Path
+
+SERVER_DIR = Path(__file__).resolve().parents[1]
+
+SCHEMA = [
+    """CREATE TABLE IF NOT EXISTS profiles (
+        id TEXT PRIMARY KEY,
+        phone_key TEXT NOT NULL,
+        contact_key TEXT NOT NULL,
+        data TEXT NOT NULL,
+        updated DOUBLE PRECISION NOT NULL)""",
+    "CREATE INDEX IF NOT EXISTS profiles_phone ON profiles (phone_key)",
+    """CREATE TABLE IF NOT EXISTS emergencies (
+        id TEXT PRIMARY KEY,
+        num INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        created DOUBLE PRECISION NOT NULL,
+        data TEXT NOT NULL)""",
+    "CREATE INDEX IF NOT EXISTS emergencies_status ON emergencies (status)",
+    """CREATE TABLE IF NOT EXISTS alerts (
+        id INTEGER PRIMARY KEY,
+        emergency TEXT NOT NULL,
+        receiver TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        sent DOUBLE PRECISION NOT NULL,
+        received DOUBLE PRECISION,
+        message TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS reports (
+        seq INTEGER PRIMARY KEY,
+        segment TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        by_whom TEXT NOT NULL,
+        t DOUBLE PRECISION NOT NULL)""",
+    "CREATE INDEX IF NOT EXISTS reports_segment ON reports (segment, seq)",
+    """CREATE TABLE IF NOT EXISTS hospitals (
+        id TEXT PRIMARY KEY,
+        free_beds INTEGER NOT NULL,
+        waiting_s DOUBLE PRECISION NOT NULL,
+        beds_updated DOUBLE PRECISION NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS ambulances (
+        id TEXT PRIMARY KEY,
+        lat DOUBLE PRECISION NOT NULL,
+        lng DOUBLE PRECISION NOT NULL,
+        heading DOUBLE PRECISION NOT NULL,
+        status TEXT NOT NULL,
+        last_update DOUBLE PRECISION NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS usual_speeds (
+        segment TEXT NOT NULL,
+        weekday INTEGER NOT NULL,
+        slot INTEGER NOT NULL,
+        kmph DOUBLE PRECISION NOT NULL,
+        PRIMARY KEY (segment, weekday, slot))""",
+    """CREATE TABLE IF NOT EXISTS meta (
+        k TEXT PRIMARY KEY,
+        v TEXT NOT NULL)""",
+]
+
+
+class Store:
+    def __init__(self, url: str):
+        self.url = url
+        self.lock = threading.Lock()  # API requests run on several threads
+        if url.startswith("sqlite:///"):
+            import sqlite3
+            path = url[len("sqlite:///"):]
+            if path != ":memory:":
+                p = Path(path)
+                if not p.is_absolute():
+                    p = SERVER_DIR / p
+                p.parent.mkdir(parents=True, exist_ok=True)
+                path = str(p)
+            self.conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+            self.conn.execute("PRAGMA journal_mode=WAL")
+            self.conn.execute("PRAGMA synchronous=NORMAL")
+            self.pg = False
+        elif url.startswith(("postgresql://", "postgres://")):
+            try:
+                import psycopg
+            except ImportError as exc:
+                raise RuntimeError('PostgreSQL needs psycopg: pip install "psycopg[binary]"') from exc
+            self.conn = psycopg.connect(url, autocommit=True)
+            self.pg = True
+        else:
+            raise ValueError("DATABASE_URL must start with sqlite:/// or postgresql://")
+        for stmt in SCHEMA:
+            self._exec(stmt)
+        self._report_seq = int(self._all("SELECT MAX(seq) FROM reports")[0][0] or 0)
+
+    # ---- low level -------------------------------------------------------------
+    def _sql(self, q: str) -> str:
+        return q.replace("?", "%s") if self.pg else q
+
+    def _exec(self, q: str, args: tuple = ()) -> None:
+        with self.lock:
+            self.conn.execute(self._sql(q), args)
+
+    def _many(self, q: str, rows: list[tuple]) -> None:
+        if not rows:
+            return
+        with self.lock:
+            if self.pg:
+                with self.conn.cursor() as cur:
+                    cur.executemany(self._sql(q), rows)
+            else:
+                self.conn.execute("BEGIN")
+                try:
+                    self.conn.executemany(q, rows)
+                    self.conn.execute("COMMIT")
+                except Exception:
+                    self.conn.execute("ROLLBACK")
+                    raise
+
+    def _all(self, q: str, args: tuple = ()) -> list[tuple]:
+        with self.lock:
+            return list(self.conn.execute(self._sql(q), args).fetchall())
+
+    def close(self) -> None:
+        with self.lock:
+            self.conn.close()
+
+    # ---- profiles ------------------------------------------------------------------
+    def save_profile(self, p: dict, phone_key: str, contact_key: str, t: float) -> None:
+        self._exec("INSERT INTO profiles (id, phone_key, contact_key, data, updated) VALUES (?, ?, ?, ?, ?) "
+                   "ON CONFLICT (id) DO UPDATE SET phone_key = excluded.phone_key, contact_key = excluded.contact_key, "
+                   "data = excluded.data, updated = excluded.updated",
+                   (p["id"], phone_key, contact_key, json.dumps(p), t))
+
+    def delete_profile(self, pid: str) -> None:
+        self._exec("DELETE FROM profiles WHERE id = ?", (pid,))
+
+    def profiles(self) -> list[dict]:
+        return [json.loads(r[0]) for r in self._all("SELECT data FROM profiles ORDER BY id")]
+
+    # ---- emergencies -----------------------------------------------------------------
+    def save_emergency(self, rec: dict) -> None:
+        num = int("".join(c for c in rec["id"] if c.isdigit()) or 0)
+        self._exec("INSERT INTO emergencies (id, num, status, created, data) VALUES (?, ?, ?, ?, ?) "
+                   "ON CONFLICT (id) DO UPDATE SET status = excluded.status, data = excluded.data",
+                   (rec["id"], num, rec["status"], rec["created"], json.dumps(rec)))
+
+    def emergencies(self, open_only: bool = False) -> list[dict]:
+        """open_only: trips not yet closed by the dispatcher (they still show on the screens)."""
+        q = "SELECT data FROM emergencies"
+        if open_only:
+            q += " WHERE status <> 'closed'"
+        return [json.loads(r[0]) for r in self._all(q + " ORDER BY num")]
+
+    def last_emergency_number(self) -> int:
+        r = self._all("SELECT MAX(num) FROM emergencies")
+        return int(r[0][0] or 0)
+
+    # ---- alerts ----------------------------------------------------------------------
+    def save_alert(self, a) -> None:
+        self._exec("INSERT INTO alerts (id, emergency, receiver, kind, sent, received, message) VALUES (?, ?, ?, ?, ?, ?, ?) "
+                   "ON CONFLICT (id) DO UPDATE SET received = excluded.received",
+                   (a.id, a.emergency, a.receiver, a.kind, a.sent, a.received, a.message))
+
+    def alerts(self) -> list[tuple]:
+        return self._all("SELECT id, emergency, receiver, kind, sent, received, message FROM alerts ORDER BY id")
+
+    # ---- roads -----------------------------------------------------------------------
+    def save_report(self, sid: str, kind: str, by: str, t: float) -> None:
+        # One server writes reports, so a counter orders them, even two in the same second.
+        with self.lock:
+            self._report_seq += 1
+            seq = self._report_seq
+        self._exec("INSERT INTO reports (seq, segment, kind, by_whom, t) VALUES (?, ?, ?, ?, ?)", (seq, sid, kind, by, t))
+
+    def blocked_segments(self) -> set[str]:
+        """Roads whose latest report is a blockage (not yet cleared)."""
+        rows = self._all("SELECT r.segment, r.kind FROM reports r JOIN "
+                         "(SELECT segment, MAX(seq) AS seq FROM reports GROUP BY segment) last "
+                         "ON r.seq = last.seq")
+        return {sid for sid, kind in rows if kind != "clear"}
+
+    def save_usual(self, rows: list[tuple[str, int, int, float]]) -> None:
+        self._many("INSERT INTO usual_speeds (segment, weekday, slot, kmph) VALUES (?, ?, ?, ?) "
+                   "ON CONFLICT (segment, weekday, slot) DO UPDATE SET kmph = excluded.kmph", rows)
+
+    def usual(self) -> list[tuple[str, int, int, float]]:
+        return self._all("SELECT segment, weekday, slot, kmph FROM usual_speeds")
+
+    # ---- fleet -----------------------------------------------------------------------
+    def save_hospital(self, h) -> None:
+        self._exec("INSERT INTO hospitals (id, free_beds, waiting_s, beds_updated) VALUES (?, ?, ?, ?) "
+                   "ON CONFLICT (id) DO UPDATE SET free_beds = excluded.free_beds, waiting_s = excluded.waiting_s, "
+                   "beds_updated = excluded.beds_updated", (h.id, h.free_beds, h.waiting_s, h.beds_updated))
+
+    def hospitals(self) -> dict[str, tuple[int, float, float]]:
+        return {r[0]: (int(r[1]), float(r[2]), float(r[3]))
+                for r in self._all("SELECT id, free_beds, waiting_s, beds_updated FROM hospitals")}
+
+    def save_ambulances(self, ambs) -> None:
+        self._many("INSERT INTO ambulances (id, lat, lng, heading, status, last_update) VALUES (?, ?, ?, ?, ?, ?) "
+                   "ON CONFLICT (id) DO UPDATE SET lat = excluded.lat, lng = excluded.lng, heading = excluded.heading, "
+                   "status = excluded.status, last_update = excluded.last_update",
+                   [(a.id, a.pos[0], a.pos[1], a.heading, a.status, a.last_update) for a in ambs])
+
+    def ambulances(self) -> dict[str, tuple]:
+        return {r[0]: r[1:] for r in self._all("SELECT id, lat, lng, heading, status, last_update FROM ambulances")}
+
+    # ---- small values -------------------------------------------------------------------
+    def set_meta(self, k: str, v) -> None:
+        self._exec("INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v", (k, json.dumps(v)))
+
+    def meta(self, k: str, default=None):
+        r = self._all("SELECT v FROM meta WHERE k = ?", (k,))
+        return json.loads(r[0][0]) if r else default
+
+
+def from_env(simulate: bool) -> Store | None:
+    """Real use keeps a database by default. The simulated demo starts fresh each time unless
+    DATABASE_URL is set."""
+    url = os.environ.get("DATABASE_URL", "")
+    if not url:
+        if simulate:
+            return None
+        url = "sqlite:///data/ambulance.db"
+    return Store(url)
