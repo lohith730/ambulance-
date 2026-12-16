@@ -30,6 +30,10 @@ STATUSES = ["requested", "waiting", "assigned", "on_the_way", "arrived", "to_hos
 
 
 # How far from the nearest known junction an SOS may be (metres).
+class OutsideArea(ValueError):
+    """The place has no road data on this server, so no ambulance can be routed there."""
+
+
 SERVICE_RADIUS_M = float(os.environ.get("SERVICE_RADIUS_M", "1500"))
 
 class Clock:
@@ -390,8 +394,8 @@ class System:
         j = self.net.nearest_junction(pos)
         far = distance_m(self.net.junctions[j].pos, pos)
         if far > SERVICE_RADIUS_M:
-            raise ValueError(f"this location is {far / 1000:.0f} km outside the test area "
-                             f"({self.net.name}); this test version cannot send an ambulance there. Call 108.")
+            raise OutsideArea(f"this place is {far / 1000:.0f} km outside the test area, {self.net.name}. "
+                              "This test version cannot send an ambulance there. Call 108.")
 
     def sms_text(self, profile_id: str, pos: LatLng) -> str:
         return f"SOS {profile_id} {pos[0]:.5f},{pos[1]:.5f}"

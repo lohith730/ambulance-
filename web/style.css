@@ -377,3 +377,10 @@ footer.small { color: var(--asphalt); font-size: 13px; border-top: 1px solid var
   .mk-amb .mk-label { display: none; }
   .mk-label { font-size: 10.5px; }
 }
+
+/* SOS: where the location comes from */
+.where { display: flex; gap: 8px; align-items: flex-start; font-size: 14px; color: var(--asphalt); margin: 12px 0 0; }
+.where .icon, .where .spin { flex: none; margin-top: 2px; }
+.where .spin { width: 15px; height: 15px; border-width: 2px; }
+#cdWhere { justify-content: center; text-align: left; max-width: 34ch; margin: 4px auto 14px; }
+button.wide { min-height: 48px; padding-inline: 22px; }
