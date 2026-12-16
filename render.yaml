@@ -20,6 +20,10 @@ services:
         value: 3.12.8
       - key: SIMULATE          # test version: simulated cars, demo accounts, codes on screen
         value: "1"
+      - key: AUTO_AREAS        # load roads, hospitals and demo ambulances for any place in India on its first SOS
+        value: "1"
+      - key: MAX_AREAS         # places kept loaded at once (each about 4,000 road pieces)
+        value: "6"
       - key: SIM_SPEED
         value: "1"             # real time, so TomTom speeds line up with the clock
       - key: AUTH_SECRET

@@ -253,15 +253,15 @@ async function rawApi(path, body, method, token, timeoutMs = 30000) {
   return data;
 }
 
-async function api(path, body, method) {
+async function api(path, body, method, timeoutMs) {
   try {
-    return await rawApi(path, body, method, session()?.token);
+    return await rawApi(path, body, method, session()?.token, timeoutMs);
   } catch (e) {
     if (e.status !== 401 || !PAGE.roles.length) throw e;
     dropSession();  // expired or signed out elsewhere: sign in again, then retry once
     await signIn();
     showWho();
-    return rawApi(path, body, method, session()?.token);
+    return rawApi(path, body, method, session()?.token, timeoutMs);
   }
 }
 
@@ -348,6 +348,9 @@ class CityMap {
     this.status = {};
     this.info = {};
     this.traffic = null;
+    this.areas = new Set([network.area || ""]);   // areas whose roads are drawn ("" is the first map)
+    this.areaInfo = {};                             // id -> {name, bbox}, every area the server has
+    this.pending = {};
     this.routes = [];
     this.markers = {};
     this.loaded = false;
@@ -377,20 +380,30 @@ class CityMap {
     this.map.on("load", () => this.onLoad());
   }
 
+  static roadFeatures(net) {
+    const at = {};
+    for (const j of net.junctions) at[j.id] = j.pos;
+    return net.segments.map((s) => ({
+      type: "Feature",
+      properties: { sid: s.id, main: !!(s.main || s.free_flow >= 50), road: s.road || "" },
+      geometry: { type: "LineString", coordinates: (s.points && s.points.length >= 2 ? s.points : [at[s.start], at[s.end]]).map(([la, ln]) => [ln, la]) },
+    }));
+  }
+
+  // Dashed outlines: the first map, plus every place loaded since (drawn or not).
+  outlines() {
+    const box = ([[w, so], [e, n]], pad) => ({ type: "Feature", properties: {},
+      geometry: { type: "LineString", coordinates: [[w - pad, so - pad], [e + pad, so - pad], [e + pad, n + pad], [w - pad, n + pad], [w - pad, so - pad]] } });
+    const fs = [box(this.bounds, 0.004)];
+    for (const a of Object.values(this.areaInfo)) fs.push(box([[a.bbox[1], a.bbox[0]], [a.bbox[3], a.bbox[2]]], 0));
+    return { type: "FeatureCollection", features: fs };
+  }
+
   onLoad() {
     const m = this.map;
-    const roads = {
-      type: "FeatureCollection",
-      features: this.net.segments.map((s) => ({
-        type: "Feature",
-        properties: { sid: s.id, main: !!(s.main || s.free_flow >= 50), road: s.road || "" },
-        geometry: { type: "LineString", coordinates: (s.points && s.points.length >= 2 ? s.points :
-          [this.net.junctions.find((j) => j.id === s.start).pos, this.net.junctions.find((j) => j.id === s.end).pos]).map(([la, ln]) => [ln, la]) },
-      })),
-    };
-    const [[w, so], [e, n]] = this.bounds, pad = 0.004;
-    m.addSource("area", { type: "geojson", data: { type: "Feature", properties: {},
-      geometry: { type: "LineString", coordinates: [[w - pad, so - pad], [e + pad, so - pad], [e + pad, n + pad], [w - pad, n + pad], [w - pad, so - pad]] } } });
+    this.roadFs = CityMap.roadFeatures(this.net);
+    const roads = { type: "FeatureCollection", features: this.roadFs };
+    m.addSource("area", { type: "geojson", data: this.outlines() });
     m.addLayer({ id: "area", type: "line", source: "area",
       paint: { "line-color": "#0e2a47", "line-width": 1.5, "line-dasharray": [3, 2], "line-opacity": ["interpolate", ["linear"], ["zoom"], 10, 0.9, 14, 0.35] } });
     m.addSource("roads", { type: "geojson", data: roads, promoteId: "sid" });
@@ -413,10 +426,7 @@ class CityMap {
     m.addLayer({ id: "routes", type: "line", source: "routes", layout: { "line-join": "round", "line-cap": "round" },
       paint: { "line-color": ["get", "color"], "line-width": ["interpolate", ["linear"], ["zoom"], 12, 3, 17, 9], "line-opacity": ["get", "opacity"] } });
 
-    for (const j of this.net.junctions.filter((x) => x.police)) {
-      const el = h("div", { class: "mk mk-police", title: `${j.name} (police post)` }, icon("shield", 13));
-      new maplibregl.Marker({ element: el }).setLngLat([j.pos[1], j.pos[0]]).addTo(m);
-    }
+    this.policeMarkers(this.net);
 
     // Hover a road: its speed and where the number came from.
     const tip = new maplibregl.Popup({ closeButton: false, closeOnClick: false, className: "road-tip", offset: 10 });
@@ -440,6 +450,7 @@ class CityMap {
     });
 
     this.loaded = true;
+    if (this.extra) this.drawExtra();
     for (const mk of Object.values(this.markers)) mk.marker.addTo(m);
     if (this.traffic) this.setTraffic(this.traffic);
     this.setRoutes(this.routes);
@@ -452,6 +463,66 @@ class CityMap {
       else { m.once("idle", () => setTimeout(go, 1200)); setTimeout(go, 3000); }
     }
     this.opts.onReady && this.opts.onReady(this);
+  }
+
+  policeMarkers(net) {
+    for (const j of net.junctions.filter((x) => x.police)) {
+      const el = h("div", { class: "mk mk-police", title: `${j.name} (police post)` }, icon("shield", 13));
+      new maplibregl.Marker({ element: el }).setLngLat([j.pos[1], j.pos[0]]).addTo(this.map);
+    }
+  }
+
+  // Draw the roads of another area (a place loaded on demand). Safe to call before the map loads.
+  addNetwork(net) {
+    const id = net.area || "";
+    if (this.areas.has(id) && id !== "") return;
+    this.areas.add(id);
+    this.extra = this.extra || [];
+    this.extra.push(net);
+    if (this.loaded) this.drawExtra();
+    this.opts.onArea && this.opts.onArea(net);
+  }
+
+  drawExtra() {
+    for (const net of this.extra || []) {
+      if (net.drawn) continue;
+      net.drawn = true;
+      this.roadFs.push(...CityMap.roadFeatures(net));
+      this.policeMarkers(net);
+    }
+    this.map.getSource("roads").setData({ type: "FeatureCollection", features: this.roadFs });
+    this.status = {};  // colour the new roads on the next traffic update
+    if (this.traffic) this.setTraffic(this.traffic);
+  }
+
+  // The server's list of areas (from /api/state or /api/areas). all: draw every one (dispatcher,
+  // police); else only those containing one of the points (a crew, a patient).
+  async syncAreas(list, { all = false, points = [] } = {}) {
+    if (!list) return [];
+    let changed = false;
+    for (const a of list) if (!this.areaInfo[a.id]) { this.areaInfo[a.id] = a; changed = true; }
+    if (changed && this.loaded) this.map.getSource("area").setData(this.outlines());
+    const inside = (a, p) => p && p[0] >= a.bbox[0] && p[0] <= a.bbox[2] && p[1] >= a.bbox[1] && p[1] <= a.bbox[3];
+    const want = list.filter((a) => !this.areas.has(a.id) && (all || points.some((p) => inside(a, p))));
+    const added = [];
+    for (const a of want) {
+      if (this.pending[a.id]) continue;
+      this.pending[a.id] = rawApi(`/api/network?area=${encodeURIComponent(a.id)}`)
+        .then((net) => { this.addNetwork(net); added.push(net); })
+        .catch(() => {})
+        .finally(() => { delete this.pending[a.id]; });
+    }
+    await Promise.all(Object.values(this.pending));
+    return added;
+  }
+
+  areaAt(p) {
+    return Object.values(this.areaInfo).find((a) => p[0] >= a.bbox[0] && p[0] <= a.bbox[2] && p[1] >= a.bbox[1] && p[1] <= a.bbox[3]);
+  }
+
+  // For /api/state?areas=...: traffic only for the roads this map draws.
+  areasParam() {
+    return [...this.areas].map((a) => a || "base").join(",");
   }
 
   roadInfo(sid, road) {
@@ -617,7 +688,7 @@ function speak(text, lang) {
 
 // A short map label: "Pilot Hospital A (demo)" -> "Pilot A", "City General Hospital" -> "City Hospital".
 function shortName(name) {
-  const n = (name || "").replace(/\s*\(demo\)\s*$/i, "").trim();
+  const n = (name || "").replace(/\s*\((demo|demo beds|none mapped here)\)\s*$/i, "").trim();
   if (n.length <= 16) return n;
   const w = n.split(/\s+/);
   return w.length > 1 ? `${w[0]} ${w[w.length - 1]}` : n.slice(0, 16);

@@ -212,10 +212,40 @@ borders are hidden: maps shown in India must use the official boundary, and Open
 does not match it. If the tiles cannot be reached, the screens fall back to the roads alone on a
 plain background. Icons are from Lucide (ISC licence, `web/vendor/LUCIDE-LICENSE.txt`).
 
-Routing, traffic and ambulances exist only in the area whose roads are loaded (the dashed box
-on the map). An SOS more than `SERVICE_RADIUS_M` (default 1500) metres from any junction of
-that area is refused with a message to call 108. Loading all of India's roads would need far
-more memory than the free server has; add more areas with the steps below.
+### Anywhere in India
+
+The server starts with one area of roads, the pilot area. When an SOS, or a phone that has just
+found its location, comes from a place more than `SERVICE_RADIUS_M` (default 1500) metres from
+any loaded road, the server loads that place on demand (`server/app/areas.py`):
+
+- It downloads the roads in a square of about 2.8 × 2.8 km around the place (side set by
+  `AREA_HALF_SIDE_M`, default 1400). The roads, the hospitals there and the name of the place come
+  from OpenStreetMap, through the public Overpass servers, tried in turn (`OVERPASS_URLS`).
+- Up to four real hospitals become destinations. Their names are real, but their beds and
+  waiting times are invented and labelled "(demo beds)". If the map has no hospital there, a
+  demo hospital is used.
+- Two demo ambulances (ALS and BLS, numbers `DEMO R1-1` and so on), three police posts and 15
+  simulated cars are added. In demo mode they get demo accounts too, for example `crew-R1A1` and
+  `hospital-R1H1`.
+- The first SOS from a new place takes up to a minute. After that, the place works like the
+  pilot area. The SOS screen starts loading as soon as the phone knows where it is, so loading
+  usually finishes before the 5-second countdown ends.
+- Each loaded place is a separate area with its own roads. No route crosses from one area to
+  another, and a trip only uses the ambulances and hospitals of its own area.
+- Loaded places are saved in the database (`areas` table, compressed), so a restart does not
+  download them again.
+- At most `MAX_AREAS` (default 6) places stay loaded. When a new place needs room, the one used
+  longest ago that has no trip under way is unloaded. At most `AREAS_PER_HOUR` (default 30) new
+  places are loaded per hour.
+
+The server refuses an SOS, with a message to call 108, from outside India or from a place where
+OpenStreetMap has almost no roads. It answers "map service busy" (HTTP 503) when no Overpass
+server responds. `AUTO_AREAS=0` turns all of this off; it is on by default when `SIMULATE=1`.
+The phone apps in `mobile/` still show only the first area.
+
+API: `GET /api/areas` lists the loaded places. `GET /api/network?area=R1` returns one place's
+roads. `POST /api/areas/prepare {lat, lng}` loads a place ahead of time and needs any sign-in.
+`GET /api/state?areas=base,R1` sends traffic for those areas only.
 
 ## Use a real map (OpenStreetMap)
 
@@ -318,7 +348,6 @@ alert test (only the car ahead is alerted), hospital ranking and complete simula
 
 ## Not in this pilot build
 
-- **Map tiles.** The map screens draw the roads themselves; there is no background map image.
 - **Mappls.** Only the Google Routes traffic feed is written; a Mappls feed would plug in the same way.
 - **MQTT, Redis and Firebase push.** WebSockets carry live updates; there is no push to a phone
   whose app is closed, and one server process holds live state (no Redis, so no second server yet).

@@ -77,6 +77,11 @@ SCHEMA = [
         name TEXT NOT NULL,
         hash TEXT NOT NULL,
         created DOUBLE PRECISION NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS areas (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        data TEXT NOT NULL,
+        created DOUBLE PRECISION NOT NULL)""",
     """CREATE TABLE IF NOT EXISTS meta (
         k TEXT PRIMARY KEY,
         v TEXT NOT NULL)""",
@@ -288,6 +293,17 @@ class Store:
     def accounts(self) -> dict[str, dict]:
         return {r[0]: {"role": r[1], "scope": r[2], "name": r[3], "hash": r[4], "demo": False}
                 for r in self._all("SELECT username, role, scope, name, hash FROM accounts")}
+
+    # ---- road maps loaded on demand (compressed OpenStreetMap data) ------------------------
+    def save_area(self, aid: str, name: str, data: str, t: float) -> None:
+        self._exec("INSERT INTO areas (id, name, data, created) VALUES (?, ?, ?, ?) "
+                   "ON CONFLICT (id) DO UPDATE SET name = excluded.name, data = excluded.data", (aid, name, data, t))
+
+    def delete_area(self, aid: str) -> None:
+        self._exec("DELETE FROM areas WHERE id = ?", (aid,))
+
+    def areas(self) -> list[tuple[str, str, str, float]]:
+        return self._all("SELECT id, name, data, created FROM areas ORDER BY created")
 
     # ---- small values -------------------------------------------------------------------
     def set_meta(self, k: str, v) -> None:
