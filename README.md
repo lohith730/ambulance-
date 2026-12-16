@@ -43,6 +43,54 @@ city there are demo accounts with the password `demo`: `dispatcher`, `hospital-H
 The Flutter patient, ambulance crew and driver apps are in [`mobile/`](mobile/README.md). They use
 the same server API as the browser screens.
 
+## Put the test version online (free: Render + Vercel)
+
+The server runs on Render's free plan and the screens on Vercel. Vercel cannot run the server
+itself: it only runs short functions, so it cannot keep the simulation going or hold the live
+connections that move the ambulance on the map. Everything below is free, with no card needed.
+
+**1. TomTom key (live traffic, optional).** Sign up at <https://developer.tomtom.com> and copy the
+API key. The free plan allows 20,000 traffic requests a month; the server uses at most 25 an
+hour (about 18,600 a month), asking first about roads ahead of moving ambulances. Without a key
+the traffic is simulated.
+
+**2. Server on Render.** In <https://render.com>: **New → Blueprint**, pick this repository. Render
+reads `render.yaml` and asks for:
+- `DEMO_PASSWORD`: the password for the demo staff accounts. Choose one: the site is public.
+- `TOMTOM_API_KEY`: the key from step 1, or leave it empty.
+- `CORS_ORIGINS`: leave it empty for now.
+
+The build downloads the real Hyderabad roads from OpenStreetMap; if that fails, the simulated grid
+is used. When the build is done, note the address, for example `https://smart-ambulance-api.onrender.com`,
+and open `…/api/auth/config` to check it answers. The free server sleeps after about 15 idle minutes;
+the first visit after that takes about a minute.
+
+**3. Screens on Vercel.** In <https://vercel.com>: **Add New → Project**, import this repository, keep
+the root directory as it is (`vercel.json` sets the rest), and add the environment variable
+`API_URL` = the Render address from step 2. Deploy. The screens are at the Vercel address, for
+example `https://smart-ambulance.vercel.app/dispatcher.html`.
+
+**4. Lock the server to your screens (optional).** Back in Render, set `CORS_ORIGINS` to the
+Vercel address, for example `https://smart-ambulance.vercel.app`.
+
+**What testers do:** open the Vercel address.
+- **Patient app:** any 10-digit number. The sign-in code is shown on screen, because no SMS is sent.
+- **Staff screens:** `dispatcher`, `hospital-H1`, `crew-A1` and so on, with your `DEMO_PASSWORD`.
+
+The Render server can also serve the screens itself at `…/web/`.
+
+The phone apps can use the same server:
+
+```bash
+flutter run --target lib/main_patient.dart --dart-define=SERVER_URL=https://smart-ambulance-api.onrender.com
+```
+
+What this test version is not:
+- **No saved history:** the free Render server has no disk, so a restart starts fresh. Set
+  `DATABASE_URL` to a free PostgreSQL database, for example from Neon, to keep history.
+- **Simulated people:** the hospitals, ambulances and patients are demo data, and the other
+  cars are simulated. With a TomTom key they drive at the real speeds where TomTom has data.
+
 ## Sign-in and who sees what
 
 | Who | Signs in with | Sees and can do |
@@ -144,7 +192,22 @@ TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:5432/test python -m pytest -q 
 For a different area, copy the city file, change `bbox`, `osm_file` and the places, and fetch again.
 Map data is © OpenStreetMap contributors (ODbL); the map screens show this credit.
 
-## Live traffic (Google Routes API)
+## Live traffic (TomTom free plan, or Google Routes API)
+
+**TomTom (free):**
+
+```bash
+TOMTOM_API_KEY=... uvicorn app.main:app --port 8000
+```
+
+For each chosen road the server asks TomTom's Traffic Flow Segment Data for the speed at the
+middle of the road. It keeps the answer only when TomTom's road passes within 40 m of ours, and
+it uses the answer's direction to decide which side of a two-way road the speed is for. A road
+TomTom reports closed is set to walking pace. Answers with low confidence are dropped. The budget
+defaults to 25 requests an hour, which keeps a month under the free 20,000. With the simulation on,
+simulated cars drive at TomTom's speed on roads it has measured.
+
+**Google Routes API (billed):**
 
 ```bash
 GOOGLE_MAPS_API_KEY=... CITY=data/hyderabad_pilot.json SIMULATE=0 uvicorn app.main:app --port 8000
@@ -177,7 +240,7 @@ The key needs the Routes API enabled. Restrict it to that API and keep it out of
 | Live tracking over WebSocket, random link code that stops working when the trip ends, last-update age | `web/track.html`, `/ws/track/{code}` |
 | Road reports (accident, block, flooding, procession) remove a road until cleared | `POST /api/reports`, `web/police.html` |
 | Ambulance time factor learned from recorded trips; prediction error vs current speed alone | `app/system.py: _segment_done`, `GET /api/metrics` |
-| Road segments of 100–500 m from a real map; map service live traffic first | `app/osm.py`, `app/city.py`, `app/live_traffic.py` |
+| Road segments of 100–500 m from a real map; map service live traffic first (TomTom free plan or Google) | `app/osm.py`, `app/city.py`, `app/live_traffic.py` |
 | Data stored: profiles, emergencies, vitals, alerts, reports, beds, usual speeds; SQLite or PostgreSQL; survives restarts | `app/store.py`; fuller PostGIS design in `server/db/schema.sql` |
 | Privacy: hospitals see medical details but not caller details, police see no patient data, drivers are anonymous and never see ambulances; only verified crew move an ambulance | `app/auth.py`, `app/main.py`, `tests/test_auth.py` |
 

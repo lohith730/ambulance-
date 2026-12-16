@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SOS – Smart Ambulance</title><link rel="stylesheet" href="style.css"></head>
-<body><script src="common.js"></script><script>document.body.prepend(nav("sos.html"))</script>
+<body><script src="config.js"></script><script src="common.js"></script><script>document.body.prepend(nav("sos.html"))</script>
 <main class="phone">
   <div class="card">
     <div class="row" style="justify-content:space-between">
@@ -100,7 +100,7 @@ function renderSent(r) {
       h("a", { class: "btn primary", href: `track.html?code=${r.code}` }, t("track")),
       h("a", { class: "btn", href: `sms:108?body=${encodeURIComponent(r.sms_fallback)}` }, t("sms"))),
     h("p", { class: "muted" }, `The dispatcher will call you back. Share this link with family: `,
-      h("a", { href: `track.html?code=${r.code}` }, `${location.origin}/web/track.html?code=${r.code.slice(0, 6)}…`)),
+      h("a", { href: `track.html?code=${r.code}` }, `${new URL("track.html", location.href).href.split("?")[0]}?code=${r.code.slice(0, 6)}…`)),
     h("div", { id: "eta" }),
     h("h3", {}, t("firstAid")), h("ol", { id: "aid" }, ...FIRST_AID.default.map((x) => h("li", {}, x))),
     h("p", { class: "muted" }, "Sample first-aid text. In the real app these voice and picture steps are written and approved by doctors."),

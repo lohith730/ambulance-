@@ -5,6 +5,7 @@ import asyncio
 import hmac
 import logging
 import os
+import re
 import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -22,6 +23,21 @@ from .dispatch import Triage
 from .system import System
 
 log = logging.getLogger("smart_ambulance")
+
+
+class _HideTokens(logging.Filter):
+    """WebSockets carry the sign-in token in the address; keep it out of the server logs."""
+    pattern = re.compile(r"(token=)[^&\s\"']+")
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.getMessage()
+        if "token=" in msg:
+            record.msg, record.args = self.pattern.sub(r"\1[hidden]", msg), ()
+        return True
+
+
+for _name in ("uvicorn.access", "uvicorn.error"):
+    logging.getLogger(_name).addFilter(_HideTokens())
 SIMULATE = os.environ.get("SIMULATE", "1") == "1"
 store = storemod.from_env(SIMULATE)
 system = System(simulate=SIMULATE, store=store)
@@ -48,7 +64,10 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(title="Smart Ambulance System", lifespan=lifespan)
 # The phone apps' web build is served from another origin during development.
-app.add_middleware(CORSMiddleware, allow_origins=os.environ.get("CORS_ORIGINS", "*").split(","),
+# Which web addresses may call the API: CORS_ORIGINS, comma-separated (blank means any).
+# Sign-in uses a token header, not cookies, so "any" exposes nothing a token does not already allow.
+CORS = [o.strip().rstrip("/") for o in (os.environ.get("CORS_ORIGINS") or "*").split(",") if o.strip()] or ["*"]
+app.add_middleware(CORSMiddleware, allow_origins=CORS,
                    allow_methods=["*"], allow_headers=["*"])
 
 
@@ -203,7 +222,9 @@ def _signed(token: str, s: Session) -> dict:
 @app.get("/api/auth/config")
 def auth_config():
     """What the sign-in screens should offer. demo: the simulated city with demo accounts."""
-    return {"demo": auth.demo, "demo_password": authmod.DEMO_PASSWORD if auth.demo else None,
+    # The default demo password is shown on the sign-in screens; one you chose is not.
+    shown = auth.demo and authmod.DEMO_PASSWORD == "demo"
+    return {"demo": auth.demo, "demo_password": authmod.DEMO_PASSWORD if shown else None,
             "sms_signin": auth.demo or auth.send_sms is not None}
 
 

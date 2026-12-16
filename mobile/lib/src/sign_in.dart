@@ -152,9 +152,12 @@ class _SignInScreenState extends State<SignInScreen> {
         const SizedBox(height: 12),
         FilledButton(key: const Key('login'), onPressed: busy ? null : _login, child: Text(s.t('signIn'))),
         if (demo)
-          const Padding(
-            padding: EdgeInsets.only(top: 16),
-            child: Text('Demo (simulated city only): crew-A1 … crew-A4, password "demo".', style: TextStyle(color: Colors.black54)),
+          Padding(
+            padding: const EdgeInsets.only(top: 16),
+            child: Text(
+                'Demo (simulated city only): crew-A1 … crew-A4, '
+                '${config?['demo_password'] != null ? 'password "${config!['demo_password']}"' : 'ask the organiser for the password'}.',
+                style: const TextStyle(color: Colors.black54)),
           ),
       ]);
     }

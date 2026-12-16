@@ -260,3 +260,12 @@ def test_websockets_need_the_right_token(c):
         assert ws.receive_json()["type"]
     with c.websocket_connect(f"/ws/ambulance/A1?token={crew}"):
         pass
+
+
+def test_tokens_are_hidden_in_server_logs():
+    import logging
+    rec = logging.LogRecord("uvicorn.error", logging.INFO, "", 0,
+                            '%s - "WebSocket %s" [accepted]', ("127.0.0.1:5", "/ws/dispatch?token=abc.def-ghi"), None)
+    for f in logging.getLogger("uvicorn.error").filters:
+        f.filter(rec)
+    assert "abc.def" not in rec.getMessage() and "token=[hidden]" in rec.getMessage()

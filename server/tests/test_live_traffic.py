@@ -71,3 +71,105 @@ def test_bad_key_stops_the_round():
     net, tm, feed, _ = make(post)
     assert feed.poll([], T0) == 0
     assert n[0] == 1 and feed.errors == 1
+
+
+# ------------------------------------------------------------------ TomTom
+from app.geo import offset  # noqa: E402
+from app.live_traffic import TomTomTraffic, from_env  # noqa: E402
+from app.network import ORIGIN  # noqa: E402
+
+
+def tomtom(answer, max_per_hour=25, interval_s=300):
+    net = build_pilot_network()
+    tm = TrafficModel(net)
+    urls = []
+
+    def get(url):
+        urls.append(url)
+        return answer(url) if callable(answer) else answer
+    feed = TomTomTraffic(net, tm, "tt-key", max_per_hour, interval_s, get=get, now=lambda: T0)
+    return net, tm, feed, urls
+
+
+def flow(points, speed=18, closed=False, confidence=0.9):
+    return {"flowSegmentData": {"frc": "FRC3", "currentSpeed": speed, "freeFlowSpeed": 45,
+                                "currentTravelTime": 80, "freeFlowTravelTime": 32, "confidence": confidence,
+                                "roadClosure": closed,
+                                "coordinates": {"coordinate": [{"latitude": a, "longitude": b} for a, b in points]}}}
+
+
+def along_road(net, sid, reverse=False):
+    pts = list(net.segments[sid].points)
+    return pts[::-1] if reverse else pts
+
+
+def test_tomtom_request_and_speed_for_our_direction():
+    net = build_pilot_network()
+    sid = "J0_0>J0_1"
+    _, tm, feed, urls = tomtom(flow(along_road(net, sid), speed=18))
+    assert feed.measure_roads(sid) == [(sid, 18.0)]
+    u = urls[0]
+    assert u.startswith("https://api.tomtom.com/traffic/services/4/flowSegmentData/absolute/18/json?")
+    assert "key=tt-key" in u and "unit=kmph" in u and "point=17.43" in u
+
+
+def test_tomtom_opposite_direction_goes_to_the_reverse_road():
+    net = build_pilot_network()
+    sid = "J0_0>J0_1"
+    _, _, feed, _ = tomtom(flow(along_road(net, sid, reverse=True), speed=9))
+    assert feed.measure_roads(sid) == [("J0_1>J0_0", 9.0)]
+
+
+def test_tomtom_other_road_low_confidence_and_closure():
+    net = build_pilot_network()
+    sid = "J0_0>J0_1"
+    far = [offset(p, 0, 120) for p in along_road(net, sid)]  # a parallel road 120 m away
+    assert tomtom(flow(far))[2].measure_roads(sid) == []
+    assert tomtom(flow(along_road(net, sid), confidence=0.1))[2].measure_roads(sid) == []
+    assert tomtom(flow(along_road(net, sid), closed=True))[2].measure_roads(sid) == [(sid, 2.0)]
+    assert tomtom({"flowSegmentData": {}})[2].measure_roads(sid) == []
+
+
+def test_tomtom_stays_inside_the_free_plan():
+    net = build_pilot_network()
+    _, tm, feed, urls = tomtom(lambda url: flow([ORIGIN, offset(ORIGIN, 1, 0)]))
+    clock = [T0]
+    feed.now = lambda: clock[0]
+    rounds = 0
+    for _ in range(31 * 24 * 12):  # a 31-day month of 5-minute rounds
+        feed.poll(["J0_0>J0_1"], clock[0])
+        clock[0] += 300
+        rounds += 1
+    assert len(urls) <= 20_000
+    assert len(urls) >= 15_000  # and it does use the allowance
+
+
+def test_tomtom_bad_key_stops_the_round():
+    def get(url):
+        raise urllib.error.HTTPError(url, 403, "Forbidden", {}, None)
+    net, tm, feed, _ = tomtom(None)
+    feed.get = get
+    assert feed.poll([], T0) == 0
+    assert feed.errors == 1 and feed.status()["provider"] == "tomtom"
+
+
+def test_provider_chosen_from_environment(monkeypatch):
+    net = build_pilot_network()
+    tm = TrafficModel(net)
+    monkeypatch.delenv("GOOGLE_MAPS_API_KEY", raising=False)
+    monkeypatch.delenv("TOMTOM_API_KEY", raising=False)
+    assert from_env(net, tm) is None
+    monkeypatch.setenv("TOMTOM_API_KEY", "x")
+    feed = from_env(net, tm)
+    assert isinstance(feed, TomTomTraffic) and feed.max_per_hour == 25
+
+
+def test_simulated_cars_follow_live_speeds():
+    from app.system import ManualClock, System
+    s = System(clock=ManualClock(T0), seed=1, simulate=True)
+    sid = "J0_0>J0_1"
+    made_up = s.true_speed(sid, T0)
+    s.live = object()  # a live feed is on
+    s.traffic.set_map_speed(sid, 7.0, T0)
+    assert s.true_speed(sid, T0 + 60) == 7.0
+    assert s.true_speed(sid, T0 + 2000) == made_up  # an old reading no longer counts

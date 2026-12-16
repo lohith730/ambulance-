@@ -341,7 +341,11 @@ class System:
         seg = self.net.segments[sid]
         if sid in self.traffic.blocked:
             return 2.0
-        v = min(seg.free_flow_kmph, seg.free_flow_kmph * rush_factor(now) * self.truth_noise[sid])
+        m = self.traffic.map_speed.get(sid) if self.live else None
+        if m and now - m[0] <= 900:
+            v = m[1]  # live traffic from the map service: simulated cars drive at the real speed
+        else:
+            v = min(seg.free_flow_kmph, seg.free_flow_kmph * rush_factor(now) * self.truth_noise[sid])
         inc = self.incidents.get(sid)
         if inc:
             if now < inc[1]:

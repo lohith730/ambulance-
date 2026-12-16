@@ -43,7 +43,8 @@ OTP_MAX_TRIES = 5
 OTP_PER_10_MIN = 3
 LOGIN_FAILS_ALLOWED = 5     # per user name in LOCK_S
 LOCK_S = 300
-DEMO_PASSWORD = "demo"
+# Password of the demo accounts (simulated city only). Set DEMO_PASSWORD on a public test site.
+DEMO_PASSWORD = os.environ.get("DEMO_PASSWORD", "") or "demo"
 
 DEFAULT_ACCOUNTS = Path(__file__).resolve().parents[1] / "data" / "accounts.json"
 

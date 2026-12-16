@@ -1,6 +1,7 @@
 // Shared helpers for every screen: API calls, live sockets, the city map, languages and voice.
 
-const API = location.origin;
+// The server's address. Same place as the screens by default; on Vercel, config.js sets it.
+const API = (window.API_BASE || location.origin).replace(/\/+$/, "");
 
 // ---- sign-in ----------------------------------------------------------------
 // Each screen says which roles may use it. Sign-ins are kept per role, so the demo can switch
@@ -81,16 +82,16 @@ async function doSignIn() {
       pw.addEventListener("keydown", (ev) => { if (ev.key === "Enter") go(); });
       box.append(h("h2", {}, "Staff sign-in"), h("label", {}, "User ", user), h("label", {}, "Password ", pw),
         h("button", { class: "primary", onclick: go }, "Sign in"), err,
-        cfg.demo ? h("p", { class: "muted" }, demoHint()) : null);
+        cfg.demo ? h("p", { class: "muted" }, demoHint(cfg)) : null);
     }
     document.body.append(veil);
     box.querySelector("input").focus();
   });
 }
 
-function demoHint() {
+function demoHint(cfg) {
   const ex = { dispatcher: "dispatcher", hospital: "hospital-H1", crew: "crew-A1", police: "police-<junction id>" };
-  return `Demo accounts (simulated city only): ${PAGE.roles.map((r) => ex[r]).filter(Boolean).join(", ")}; password "demo".`;
+  return `Demo accounts (simulated city only): ${PAGE.roles.map((r) => ex[r]).filter(Boolean).join(", ")}; ${cfg.demo_password ? `password "${cfg.demo_password}"` : "ask the organiser for the password"}.`;
 }
 
 function showWho() {
