@@ -312,7 +312,8 @@ class CityMap {
         m.append(svg("circle", { r: extra.parked ? 3 : 4, fill: extra.parked ? "#adb5bd" : "#495057", "fill-opacity": 0.7 }));
       }
       if (label) {
-        const t = svg("text", { y: kind === "car" ? -8 : -20, "text-anchor": "middle", "font-size": 15, class: "mk-label" });
+        // Hospital names go below the icon, so an ambulance parked there does not cover them.
+        const t = svg("text", { y: kind === "car" ? -8 : kind === "hospital" ? 32 : -20, "text-anchor": "middle", "font-size": 15, class: "mk-label" });
         t.textContent = label;
         m.append(t);
       }
@@ -411,6 +412,14 @@ function speak(text, lang) {
   u.lang = VOICE_LANG[lang || getLang()] || "en-IN";
   speechSynthesis.cancel();
   speechSynthesis.speak(u);
+}
+
+// A short map label: "Pilot Hospital A (demo)" -> "Pilot A", "City General Hospital" -> "City Hospital".
+function shortName(name) {
+  const n = (name || "").replace(/\s*\(demo\)\s*$/i, "").trim();
+  if (n.length <= 16) return n;
+  const w = n.split(/\s+/);
+  return w.length > 1 ? `${w[0]} ${w[w.length - 1]}` : n.slice(0, 16);
 }
 
 function nav(active) {

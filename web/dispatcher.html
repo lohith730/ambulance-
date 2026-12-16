@@ -60,7 +60,7 @@ async function refresh() {
   state = await api("/api/state");
   map.setTraffic(state.traffic);
   $("#clock").textContent = `Simulated time ${fmtTime(state.time)} · running ${state.speed}× real time`;
-  for (const hsp of state.hospitals) map.marker("h" + hsp.id, "hospital", hsp.pos, `${hsp.name.split(" ")[0]} · ${hsp.free_beds} beds`);
+  for (const hsp of state.hospitals) map.marker("h" + hsp.id, "hospital", hsp.pos, `${shortName(hsp.name)} · ${hsp.free_beds} beds`);
   for (const c of state.cars) map.marker("c" + c.id, "car", c.pos, null, { parked: c.parked });
   for (const a of state.ambulances) map.marker("a" + a.id, "ambulance", a.pos, a.vehicle_no.slice(-4), { heading: a.heading });
   const routes = [];

@@ -133,3 +133,14 @@ def test_missing_map_file_explains_how_to_fetch(tmp_path):
     (tmp_path / "city.json").write_text(json.dumps({"osm_file": "nope.json", "bbox": [1, 2, 3, 4]}))
     with pytest.raises(FileNotFoundError, match="python -m app.osm fetch 1 2 3 4"):
         System(clock=ManualClock(T0), city=str(tmp_path / "city.json"))
+
+
+def test_hospitals_can_snap_to_a_main_road_crossing():
+    from app.geo import distance_m
+    from app.network import build_pilot_network
+    net = build_pilot_network()
+    p = net.junctions["J1_4"].pos  # on a side street
+    assert net.nearest_main_junction(p, within_m=10) == "J1_4"  # nothing main that close: stay
+    j = net.nearest_main_junction(p, within_m=600)  # test grid crossings are about 400 m apart
+    assert j != "J1_4" and distance_m(net.junctions[j].pos, p) <= 600
+    assert any(net.segments[s].main for s in net.out[j]) and len(net.out[j]) >= 3

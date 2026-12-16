@@ -67,7 +67,7 @@ async function poll() {
   if (!e) { box.append(h("p", { class: "muted" }, `No active trip. Status: ${me.status}.`)); map.setRoutes([]); map.sweep(); return; }
   map.marker("pt", "patient", e.pos, "Patient");
   const hsp = st.hospitals.find((x) => x.id === e.hospital);
-  if (hsp) map.marker("hsp", "hospital", hsp.pos, hsp.name.split(" ")[0]);
+  if (hsp) map.marker("hsp", "hospital", hsp.pos, shortName(hsp.name));
   map.setRoutes(e.route ? [{ points: e.route.points, color: "#e03131" }] : []);
   map.sweep();
   const p = e.profile;

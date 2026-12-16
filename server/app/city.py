@@ -22,6 +22,9 @@ class CityLayout:
     police_posts: list[LatLng] = field(default_factory=list)
     auto_police_posts: int = 0
     sim_cars: int = 60
+    # Hospitals and ambulance bases join the nearest main road within this many metres (0: off),
+    # so trips do not start or end down a side lane.
+    main_road_within_m: float = 0.0
 
 
 def grid_city() -> tuple[RoadNetwork, CityLayout]:
@@ -74,6 +77,7 @@ def load_city(path: str | Path) -> tuple[RoadNetwork, CityLayout]:
         police_posts=[tuple(p) for p in cfg.get("police_posts", [])],
         auto_police_posts=cfg.get("auto_police_posts", 0),
         sim_cars=cfg.get("sim_cars", 60),
+        main_road_within_m=float(cfg.get("main_road_within_m", 0)),
     )
     mark_police_posts(net, layout)
     return net, layout

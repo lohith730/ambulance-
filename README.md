@@ -166,6 +166,12 @@ TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:5432/test python -m pytest -q 
 
 ## Use a real map (OpenStreetMap)
 
+The Hyderabad pilot area is already included (`server/data/hyderabad_pilot.osm.json`: 1,835
+junctions, about 260 km of road; map data © OpenStreetMap contributors, ODbL). Start with
+`CITY=data/hyderabad_pilot.json`; on Render this happens on its own. Demo hospitals and
+ambulance bases are placed at main-road crossings (`main_road_within_m` in the city file), so
+trips do not start or end down a side lane. For another area:
+
 1. Download the roads for the pilot area once (south, west, north, east). The example is about
    2.7 × 2.7 km around Punjagutta and Banjara Hills:
 

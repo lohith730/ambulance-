@@ -47,7 +47,7 @@ function draw() {
   }
   if (ended) info.append(h("p", {}, t("ended")));
   map.marker("pt", "patient", trip.patient_pos, "");
-  if (trip.hospital) map.marker("hsp", "hospital", trip.hospital.pos, trip.hospital.name.split(" ")[0]);
+  if (trip.hospital) map.marker("hsp", "hospital", trip.hospital.pos, shortName(trip.hospital.name));
   map.setRoutes([{ points: trip.route }]);
 }
 init();

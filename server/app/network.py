@@ -77,6 +77,19 @@ class RoadNetwork:
     def nearest_junction(self, p: LatLng) -> str:
         return min(self.junctions, key=lambda j: distance_m(self.junctions[j].pos, p))
 
+    def nearest_main_junction(self, p: LatLng, within_m: float) -> str:
+        """The nearest junction on a main road, if one is within within_m; else the nearest one."""
+        def crossroads(j: str) -> bool:
+            # A real crossing (3+ roads meet), and not on a flyover, where nothing can stop.
+            near = {self.segments[s].end for s in self.out[j]} | {sg.start for sg in self.segments.values() if sg.end == j}
+            names = {self.segments[s].road.lower() for s in self.out[j]}
+            return len(near) >= 3 and not any("flyover" in n or "bridge" in n for n in names)
+        on_main = {sg.start for sg in self.segments.values() if sg.main} | {sg.end for sg in self.segments.values() if sg.main}
+        best = min((j for j in on_main if crossroads(j)), key=lambda j: distance_m(self.junctions[j].pos, p), default=None)
+        if best is not None and distance_m(self.junctions[best].pos, p) <= within_m:
+            return best
+        return self.nearest_junction(p)
+
     # ---- matching GPS points to roads ----------------------------------------
     def _cell(self, p: LatLng) -> tuple[int, int]:
         lat_m = p[0] * 111_320.0

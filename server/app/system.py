@@ -182,7 +182,10 @@ class System:
     def _seed_demo(self) -> None:
         now = self.now()
         L = self.layout
-        snap = self.net.nearest_junction
+        within = L.main_road_within_m
+
+        def snap(p):
+            return self.net.nearest_main_junction(p, within) if within > 0 else self.net.nearest_junction(p)
         for h in L.hospitals:
             self.hospitals[h["id"]] = Hospital(
                 h["id"], h["name"], snap(tuple(h["at"])), set(h.get("specialties", ["general"])),

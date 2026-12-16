@@ -6,11 +6,13 @@ services:
     runtime: python
     plan: free
     rootDir: server
-    # The real Hyderabad roads are downloaded at build time; if that fails, the simulated grid is used.
+    # The real Hyderabad roads are in the repository (OpenStreetMap, ODbL). If the file is ever
+    # missing they are downloaded; if that fails too, the simulated grid is used.
     buildCommand: >-
       pip install -r requirements.txt &&
-      (python -m app.osm fetch 17.415 78.435 17.440 78.460 -o data/hyderabad_pilot.osm.json
-      || echo "Map download failed: the server will use the simulated grid")
+      ([ -f data/hyderabad_pilot.osm.json ] ||
+      python -m app.osm fetch 17.415 78.435 17.440 78.460 -o data/hyderabad_pilot.osm.json ||
+      echo "Map download failed: the server will use the simulated grid")
     startCommand: sh start.sh
     healthCheckPath: /api/auth/config
     envVars:
