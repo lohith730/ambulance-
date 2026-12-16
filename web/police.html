@@ -1,7 +1,8 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#0e2a47"><title>Traffic police – Smart Ambulance</title>
-<link rel="preload" href="fonts/archivo-latin.woff2" as="font" type="font/woff2" crossorigin><link rel="stylesheet" href="style.css"></head>
+<link rel="preload" href="fonts/archivo-latin.woff2" as="font" type="font/woff2" crossorigin><link rel="stylesheet" href="vendor/maplibre/maplibre-gl.css"><link rel="stylesheet" href="style.css">
+<script src="vendor/maplibre/maplibre-gl.js"></script><script src="icons.js"></script></head>
 <body><script src="config.js"></script><script src="common.js"></script><script>document.body.prepend(nav("police.html"))</script>
 <main class="grid">
   <section>
@@ -31,7 +32,7 @@ async function init() {
   sel.value = localStorage.getItem("junction") || sel.options[0].value;
   if (me.role === "police") { sel.value = me.scope; sel.disabled = true; }
   sel.onchange = () => { localStorage.setItem("junction", sel.value); connect(); };
-  map = new CityMap($("#map"), net, { onSegment: (sid) => { seg = sid; $("#seg").textContent = `Road ${sid}`; } });
+  map = new CityMap($("#map"), net, { onSegment: (sid) => { seg = sid; const t = map.info[sid]; $("#seg").textContent = `Road ${sid}${t ? `: ${Math.round(t.v)} km/h, ${t.status}` : ""}`; }, padding: panelPadding });
   $("#legend").append(legend());
   document.querySelectorAll("button[data-kind]").forEach((b) => b.onclick = async () => {
     if (!seg) { $("#seg").textContent = "Click a road on the map first."; return; }
@@ -68,7 +69,7 @@ async function refresh() {
   map.setTraffic(st.traffic);
   const trips = st.emergencies.filter((e) => e.ambulance && ["assigned", "on_the_way", "to_hospital"].includes(e.status));
   for (const e of trips) map.marker("a" + e.id, "ambulance", e.ambulance.pos, e.ambulance.vehicle_no.slice(-4));
-  map.setRoutes(trips.map((e) => ({ points: e.route ? e.route.points : [], color: "#d7192f" })));
+  map.setRoutes(trips.map((e) => ({ points: e.route ? e.route.points : [], color: "#2f6db5" })));
   map.sweep();
   $("#trips").innerHTML = "";
   $("#trips").append(...(trips.length ? trips.map((e) => h("div", {}, `${e.id}: ${e.ambulance.vehicle_no}, arrives in ${fmtEta(e.eta_s)}`)) : ["None right now."]));

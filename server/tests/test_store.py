@@ -185,3 +185,45 @@ def test_storage_kind_never_shows_the_address():
     st.url = "postgresql://postgres.abc:secret@aws-0-ap-south-1.pooler.supabase.com:5432/postgres"
     st.pg = True
     assert st.kind == "supabase"
+
+
+def test_password_with_symbols_is_encoded():
+    from app.store import fix_password
+    url = "postgresql://postgres.abc:my@pass:w/rd#1@aws-1-eu-west-1.pooler.supabase.com:5432/postgres"
+    assert fix_password(url) == ("postgresql://postgres.abc:my%40pass%3Aw%2Frd%231"
+                                 "@aws-1-eu-west-1.pooler.supabase.com:5432/postgres")
+    assert fix_password(fix_password(url)) == fix_password(url)  # already encoded: unchanged
+    plain = "postgresql://u:secret@host:5432/db"
+    assert fix_password(plain) == plain
+
+
+def test_connection_error_hides_the_password():
+    from app.store import hide_password
+    url = "postgresql://u:abc@1723@host/db"
+    msg = "failed to resolve host '1723@host'; password abc@1723 rejected"
+    out = hide_password(msg, url)
+    assert "1723" not in out and "abc" not in out
+
+
+def test_bad_database_url_stops_with_a_clear_message(monkeypatch):
+    from app import store
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:pa55@nowhere.invalid:5432/db")
+    with pytest.raises(SystemExit) as e:
+        store.from_env(simulate=True)
+    assert "DATABASE_URL could not be used" in str(e.value) and "pa55" not in str(e.value)
+
+
+def test_supabase_sql_file_matches_the_server_tables():
+    from pathlib import Path
+    from app.store import schema_sql
+    assert (Path(__file__).parents[1] / "db" / "supabase.sql").read_text() == schema_sql()
+
+
+def test_supabase_sql_runs_on_postgres():
+    if not PG:
+        pytest.skip("set TEST_DATABASE_URL to also test PostgreSQL")
+    import psycopg
+    from app.store import schema_sql
+    with psycopg.connect(PG, autocommit=True) as c:
+        c.execute(schema_sql())
+        c.execute(schema_sql())  # twice: safe to rerun

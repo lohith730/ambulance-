@@ -1,3 +1,4 @@
+import pytest
 import math
 
 from app import alerts
@@ -296,3 +297,12 @@ def test_crew_trip_endpoint_and_cors():
         r = c.options(f"/api/ambulances/{aid}/trip", headers={"Origin": "http://localhost:5000", "Access-Control-Request-Method": "GET"})
         assert r.headers.get("access-control-allow-origin") in ("*", "http://localhost:5000")
         assert [p["id"] for p in c.get("/api/profiles", headers=d).json()][:2] == ["P1", "P2"]
+
+
+def test_sos_outside_the_test_area_is_refused():
+    """The map covers all of India, but only the area with road data can be routed."""
+    s = System(clock=ManualClock(1_765_000_000.0), seed=1, simulate=False)
+    with pytest.raises(ValueError, match="outside the test area"):
+        s.sos((28.6139, 77.2090))  # New Delhi
+    j = next(iter(s.net.junctions.values()))
+    assert s.sos(j.pos).id

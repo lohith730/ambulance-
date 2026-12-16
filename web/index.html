@@ -1,46 +1,46 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#0e2a47">
-<title>Smart Ambulance: test version for Hyderabad</title>
+<meta name="description" content="Smart Ambulance test version: SOS, dispatch and traffic-aware routing on a map of India.">
+<title>Smart Ambulance: test version</title>
 <link rel="preload" href="fonts/archivo-latin.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="style.css"></head>
+<link rel="stylesheet" href="vendor/maplibre/maplibre-gl.css"><link rel="stylesheet" href="style.css">
+<script src="vendor/maplibre/maplibre-gl.js"></script><script src="icons.js"></script></head>
 <body><script src="config.js"></script><script src="common.js"></script><script>document.body.prepend(nav("index.html"))</script>
-<main class="home">
-  <section class="hero">
-    <div>
-      <h1>Get the ambulance through the traffic.</h1>
-      <p class="lede">A test version for Punjagutta, Hyderabad. One press of SOS finds the nearest ambulance and plans its
-        route on live and predicted traffic. Drivers ahead are asked to move left, police hold the junctions, and the
-        hospital sees the patient's vitals before they arrive.</p>
-      <div class="row">
-        <a class="btn danger" href="sos.html">Press SOS</a>
-        <a class="btn" href="dispatcher.html">Open the dispatcher</a>
-      </div>
+<section class="hero" aria-label="Map">
+  <div id="map"></div>
+  <div class="hero-card">
+    <h1>Get the ambulance through the traffic.</h1>
+    <p class="lede">One press of SOS finds the nearest free ambulance and plans its route on live and predicted
+      traffic. Drivers ahead are asked to move left, police hold the junctions, and the hospital sees the
+      patient's vitals before they arrive.</p>
+    <div class="row">
+      <a class="btn danger" href="sos.html" id="ctaSos">Press SOS</a>
+      <a class="btn" href="dispatcher.html">Open the dispatcher</a>
     </div>
-    <figure class="hero-map" style="margin:0">
-      <div id="map"><p class="muted">Loading the road map. If the server was asleep this takes about a minute.</p></div>
-      <figcaption id="mapnote"></figcaption>
-    </figure>
-  </section>
+    <p class="hero-note" id="mapnote" aria-live="polite">Loading the map. If the server was asleep this takes about a minute.</p>
+  </div>
+</section>
 
+<main class="home">
   <h2 class="section">Pick your screen</h2>
   <div class="roles" id="roles">
-    <a class="sos" href="sos.html"><strong>Patient SOS</strong>
+    <a class="sos" href="sos.html" data-ic="siren"><strong>Patient SOS</strong>
       <span>Press one button. Your location and medical profile reach the dispatcher, and your family get a tracking link.</span>
       <em>Sign in with any phone number</em></a>
-    <a href="dispatcher.html"><strong>Dispatcher</strong>
+    <a href="dispatcher.html" data-ic="radio"><strong>Dispatcher</strong>
       <span>Call the patient back, confirm the ambulance and hospital, block roads and watch the city's traffic.</span>
       <em>User: dispatcher</em></a>
-    <a href="ambulance.html"><strong>Ambulance crew</strong>
+    <a href="ambulance.html" data-ic="ambulance"><strong>Ambulance crew</strong>
       <span>Follow the route with spoken rerouting, read the patient's profile and landmark, send vitals to the hospital.</span>
       <em>User: crew-A1 to crew-A4</em></a>
-    <a href="hospital.html"><strong>Hospital</strong>
+    <a href="hospital.html" data-ic="hospital"><strong>Hospital</strong>
       <span>Accept or decline incoming patients, see vitals and arrival time, keep free beds up to date.</span>
       <em>User: hospital-H1 to H3</em></a>
-    <a href="police.html"><strong>Traffic police</strong>
+    <a href="police.html" data-ic="shield"><strong>Traffic police</strong>
       <span>Hear about an ambulance 90 seconds before it reaches your junction. Report a blocked road and clear it again.</span>
       <em id="policeUser">User: police- and your junction</em></a>
-    <a href="driver.html"><strong>Driver</strong>
+    <a href="driver.html" data-ic="car"><strong>Driver</strong>
       <span>Leave it open while you drive. It speaks only when an ambulance is behind you on its route.</span>
       <em>No sign-in</em></a>
   </div>
@@ -54,26 +54,47 @@
     <li><b>Hospital</b>Chosen by specialty, free beds and travel time. It sees vitals on the way.</li>
   </ol>
 
+  <h2 class="section">What this test covers</h2>
+  <div class="scope">
+    <div><h3 data-ic="map-pin">The map covers India</h3>
+      <p>Pan and zoom anywhere in the country. Borders are not drawn: maps shown in India must use the official
+        boundary, and the free map data does not have it.</p></div>
+    <div><h3 data-ic="route">Routing works in the test area</h3>
+      <p>Ambulances, traffic and routes exist only inside the dashed area, where the road data is loaded. An SOS from
+        anywhere else is refused with a reminder to call 108.</p></div>
+    <div><h3 data-ic="activity">Live data</h3>
+      <p>Every screen updates over a WebSocket as things happen: ambulance positions, road speeds, police alerts and
+        hospital requests. Road speeds come from TomTom when a key is set, otherwise from the simulation.</p></div>
+    <div><h3 data-ic="building-2">Stored in a database</h3>
+      <p>Emergencies, trips, vitals, alerts, blocked roads and hospital beds are saved in PostgreSQL (Supabase) when
+        one is set, so a restart of the server loses nothing.</p></div>
+  </div>
+
   <footer class="small">
     Test version: the cars are simulated and the patients are demo profiles. It is not connected to real emergency
     services. In an emergency, call 108. All demo accounts use the password set by whoever runs this server.
+    Map © OpenFreeMap, © OpenStreetMap contributors.
   </footer>
 </main>
 <script>
+document.querySelectorAll("[data-ic]").forEach((el) => {
+  el.prepend(el.tagName === "H3" ? icon(el.dataset.ic, 18) : h("span", { class: "ic" }, icon(el.dataset.ic, 20)));
+});
+$("#ctaSos").prepend(icon("siren", 18));
 (async () => {
   try {
     const net = await rawApi("/api/network");
-    // The real streets as a line drawing: main roads heavier.
-    new CityMap($("#map"), net, { roadColor: "#0e2a47", roadWidth: 0.55 });
+    window.homeMap = new CityMap($("#map"), net, { fromIndia: true, cooperative: true,
+      padding: () => innerWidth > 700 ? { top: 60, left: Math.min(620, innerWidth * 0.45), right: 60, bottom: 60 } : 30 });
     const posts = net.junctions.filter((j) => j.police);
     const real = net.name && net.name !== "Simulated grid";
     $("#mapnote").textContent = real
-      ? `The real roads of the test area: ${net.junctions.length.toLocaleString()} junctions, ${posts.length} police posts (amber). Map data © OpenStreetMap contributors.`
-      : `A simulated grid of ${net.junctions.length} junctions with ${posts.length} police posts (amber).`;
+      ? `Test area: ${net.name}, with ${net.junctions.length.toLocaleString("en-IN")} junctions and ${posts.length} police posts from real road data.`
+      : `Test area: a simulated grid of ${net.junctions.length} junctions with ${posts.length} police posts.`;
     if (posts[0]) $("#policeUser").textContent = `User: police-${posts[0].id}, or another post`;
   } catch (e) {
-    $("#map").innerHTML = "";
-    $("#map").append(h("p", { class: "note" }, `The server did not answer (${e.message}). Wait a minute and reload: the free server sleeps when nobody uses it.`));
+    $("#mapnote").className = "note";
+    $("#mapnote").textContent = `The server did not answer (${e.message}). Wait a minute and reload: the free server sleeps when nobody uses it.`;
   }
 })();
 </script></body></html>

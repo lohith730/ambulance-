@@ -29,6 +29,9 @@ AUTO_ACCEPT_S = 45         # simulated hospital accepts if nobody answers the da
 STATUSES = ["requested", "waiting", "assigned", "on_the_way", "arrived", "to_hospital", "reached", "closed"]
 
 
+# How far from the nearest known junction an SOS may be (metres).
+SERVICE_RADIUS_M = float(os.environ.get("SERVICE_RADIUS_M", "1500"))
+
 class Clock:
     """Simulated time, running `speed` times faster than real time."""
 
@@ -368,6 +371,7 @@ class System:
             if not (profile and profile.home):
                 raise ValueError("location needed: no GPS and no saved address")
             pos = profile.home
+        self.check_in_area(pos)
         self._eid += 1
         e = Emergency(f"E{self._eid}", pos, self.now(), profile, phone or (profile.phone if profile else ""),
                       language or (profile.language if profile else "en"), source, booked_by)
@@ -378,6 +382,16 @@ class System:
         self.publish("dispatch", {"type": "sos", "emergency": self.emergency_json(e)})
         self.metrics["sos_latency"].append(time.time() - t0)
         return e
+
+    def check_in_area(self, pos: LatLng) -> None:
+        """Only places this server has roads for can be routed. Anywhere else in India the map
+        still shows, but an SOS must go to 108 instead of being matched to a far-away junction."""
+        from .geo import distance_m
+        j = self.net.nearest_junction(pos)
+        far = distance_m(self.net.junctions[j].pos, pos)
+        if far > SERVICE_RADIUS_M:
+            raise ValueError(f"this location is {far / 1000:.0f} km outside the test area "
+                             f"({self.net.name}); this test version cannot send an ambulance there. Call 108.")
 
     def sms_text(self, profile_id: str, pos: LatLng) -> str:
         return f"SOS {profile_id} {pos[0]:.5f},{pos[1]:.5f}"
@@ -993,13 +1007,19 @@ class System:
             "name": self.net.name,
         }
 
-    def state_json(self) -> dict:
+    def traffic_json(self) -> dict:
+        """Road speeds for the map. Built once per traffic update, not once per request."""
+        est = self.estimates or self.traffic.estimate_all(self.now())
+        if getattr(self, "_traffic_cache", (None,))[0] is not est:
+            self._traffic_cache = (est, {sid: {"v": x.speed_kmph, "status": x.status, "src": x.source, "n": x.vehicles}
+                                         for sid, x in est.items()})
+        return self._traffic_cache[1]
+
+    def state_json(self, traffic: bool = True) -> dict:
         now = self.now()
-        est = self.estimates or self.traffic.estimate_all(now)
         return {
             "time": now, "speed": self.clock.speed,
-            "traffic": {sid: {"v": x.speed_kmph, "status": x.status, "src": x.source, "n": x.vehicles}
-                        for sid, x in est.items()},
+            "traffic": self.traffic_json() if traffic else {},
             "ambulances": [self._amb_json(a) for a in self.ambulances.values()],
             "hospitals": [{"id": h.id, "name": h.name, "junction": h.junction, "pos": list(self.net.junctions[h.junction].pos),
                            "specialties": sorted(h.specialties), "free_beds": h.free_beds, "waiting_s": h.waiting_s,

@@ -12,6 +12,7 @@ from pathlib import Path
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -67,6 +68,7 @@ app = FastAPI(title="Smart Ambulance System", lifespan=lifespan)
 # Which web addresses may call the API: CORS_ORIGINS, comma-separated (blank means any).
 # Sign-in uses a token header, not cookies, so "any" exposes nothing a token does not already allow.
 CORS = [o.strip().rstrip("/") for o in (os.environ.get("CORS_ORIGINS") or "*").split(",") if o.strip()] or ["*"]
+app.add_middleware(GZipMiddleware, minimum_size=1000)  # /api/state carries thousands of roads: about 8x smaller
 app.add_middleware(CORSMiddleware, allow_origins=CORS,
                    allow_methods=["*"], allow_headers=["*"])
 
@@ -273,8 +275,8 @@ def network():
 
 
 @app.get("/api/state")
-def state(s: Session = Depends(role(*STAFF))):
-    st = system.state_json()
+def state(traffic: bool = True, s: Session = Depends(role(*STAFF))):
+    st = system.state_json(traffic=traffic)
     if s.role == "dispatcher":
         return st
     keep = {k: st[k] for k in ("time", "speed", "traffic", "hospitals", "ambulances")}
